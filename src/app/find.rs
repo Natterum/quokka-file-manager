@@ -6,12 +6,13 @@
 use quokka_domain::{tr, trf};
 use super::*;
 use crate::config;
-use crate::search::{Hit, Kinds, Query, Search, SizeCmp, TextQuery};
+use crate::search::{Hit, HitSort, Kinds, Query, Search, SizeCmp, TextQuery};
 use egui::text::{LayoutJob, TextFormat};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const ROW: f32 = 32.0;
+const HEAD: f32 = 28.0;
 const PREVIEW_LIMIT: u64 = 512 * 1024;
 const PREVIEW_LINES: usize = 5000;
 
@@ -88,6 +89,36 @@ pub(super) struct FindDialog {
     scroll_to_sel: bool,
     list_off: f32,
     list_h: f32,
+    /// Column the results are sorted by; `None` — in the order they were found.
+    sort: Option<(HitSort, bool)>,
+    /// Indices into the hits in display order; `sel` is a position in it.
+    order: Vec<usize>,
+    /// Hit count and sort `order` was built for.
+    order_for: Option<(usize, Option<(HitSort, bool)>)>,
+}
+
+/// Result columns: header label, sort key, and whether text is right-aligned.
+fn result_columns() -> [(&'static str, HitSort, bool); 5] {
+    [
+        (tr!("Имя", "Name"), HitSort::Name, false),
+        (tr!("Папка", "Folder"), HitSort::Folder, false),
+        (tr!("Тип", "Type"), HitSort::Type, false),
+        (tr!("Размер", "Size"), HitSort::Size, true),
+        (tr!("Изменён", "Modified"), HitSort::Modified, false),
+    ]
+}
+
+/// Horizontal ranges of the result columns (same order as [`result_columns`]) in a
+/// row spanning `left..right` with `pad` on both sides.
+fn result_column_x(left: f32, right: f32, pad: f32) -> [(f32, f32); 5] {
+    const GAP: f32 = 14.0;
+    let modified = (right - pad - 112.0, right - pad);
+    let size = (modified.0 - GAP - 72.0, modified.0 - GAP);
+    let ty = (size.0 - GAP - 130.0, size.0 - GAP);
+    let name_left = left + pad + 24.0;
+    let folder_w = ((ty.0 - GAP - name_left) * 0.4).max(60.0);
+    let folder = (ty.0 - GAP - folder_w, ty.0 - GAP);
+    [(name_left, folder.0 - GAP), folder, ty, size, modified]
 }
 
 /// What the user asked for this frame.
@@ -154,6 +185,9 @@ impl FindDialog {
             scroll_to_sel: false,
             list_off: 0.0,
             list_h: 300.0,
+            sort: None,
+            order: Vec::new(),
+            order_for: None,
         })
     }
 
@@ -224,7 +258,43 @@ impl FindDialog {
     }
 
     fn hit(&self) -> Option<Hit> {
-        self.search.as_ref().and_then(|s| s.hits.get(self.sel)).cloned()
+        let i = *self.order.get(self.sel)?;
+        self.search.as_ref()?.hits.get(i).cloned()
+    }
+
+    /// Rebuild the display order when results arrive or the sort changes. The
+    /// selected result stays selected; after a re-sort the list scrolls to it.
+    fn refresh_order(&mut self) {
+        let n = self.search.as_ref().map_or(0, |s| s.hits.len());
+        let want = Some((n, self.sort));
+        if self.order_for == want {
+            return;
+        }
+        let resorted = self.order_for.is_some_and(|(_, sort)| sort != self.sort);
+        let selected = self.order.get(self.sel).copied();
+        self.order = match (&self.search, self.sort) {
+            (Some(s), Some((key, asc))) => crate::search::sort_hits(&s.hits, key, asc),
+            _ => (0..n).collect(),
+        };
+        if let Some(pos) = selected.and_then(|i| self.order.iter().position(|&o| o == i)) {
+            self.sel = pos;
+            self.scroll_to_sel |= resorted;
+        }
+        self.order_for = want;
+    }
+
+    /// Header click: ascending, then descending, then back to the order found.
+    fn click_sort(&mut self, key: HitSort) {
+        self.sort = match self.sort {
+            Some((k, true)) if k == key => Some((key, false)),
+            Some((k, false)) if k == key => None,
+            _ => Some((key, true)),
+        };
+    }
+
+    fn forget_order(&mut self) {
+        self.order.clear();
+        self.order_for = None;
     }
 
     fn stop(&mut self) {
@@ -353,6 +423,7 @@ impl QuokkaApp {
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
         }
+        fd.refresh_order();
         let running = fd.search.as_ref().is_some_and(|s| s.running);
         let n = fd.search.as_ref().map_or(0, |s| s.hits.len());
         fd.sel = fd.sel.min(n.saturating_sub(1));
@@ -607,7 +678,43 @@ impl QuokkaApp {
             // ── results: one dense line per hit, location on the right
             let (lr, _) = ui.allocate_exact_size(vec2(width, list_h), Sense::hover());
             ui.painter().hline(lr.x_range(), lr.top(), Stroke::new(1.0, BORDER()));
-            place(ui, egui::UiBuilder::new().max_rect(lr.shrink2(vec2(0.0, 1.0))), |ui| {
+            // ── column header: click to sort
+            let head = Rect::from_min_size(lr.min + vec2(0.0, 1.0), vec2(lr.width(), HEAD));
+            ui.painter().rect_filled(head, 0.0, HEADER_BG());
+            ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, BORDER()));
+            let mut sort_click = None;
+            for ((label, key, right), (x0, x1)) in result_columns().into_iter().zip(result_column_x(head.left(), head.right(), PAD)) {
+                let x0 = if key == HitSort::Name { head.left() + PAD } else { x0 };
+                let cell = Rect::from_min_max(pos2(x0 - 4.0, head.top()), pos2(x1 + 4.0, head.bottom()));
+                let resp = ui.interact(cell, Id::unique(("find-head", label)), Sense::click());
+                let p = ui.painter().with_clip_rect(cell);
+                let sorted = fd.sort.filter(|(k, _)| *k == key);
+                let color = if resp.hovered() { BLUE() } else { TEXT_SOFT() };
+                let font = regular(11.5);
+                let (text_x, align, arrow_x) = if right {
+                    (x1, Align2::RIGHT_CENTER, x0 + 6.0)
+                } else {
+                    (x0, Align2::LEFT_CENTER, x1 - 6.0)
+                };
+                p.text(pos2(text_x, head.center().y), align, label, font, color);
+                if let Some((_, asc)) = sorted {
+                    sort_arrow(&p, pos2(arrow_x, head.center().y), asc);
+                }
+                let tip = match sorted {
+                    Some((_, false)) => tr!("Сбросить сортировку", "Reset sorting"),
+                    _ => tr!("Сортировать", "Sort"),
+                };
+                if resp.on_hover_text(tip).clicked() {
+                    sort_click = Some(key);
+                }
+            }
+            if let Some(key) = sort_click {
+                fd.click_sort(key);
+                fd.refresh_order();
+            }
+            let rows_r = Rect::from_min_max(pos2(lr.left(), head.bottom() + 1.0), lr.max);
+            place(ui, egui::UiBuilder::new().max_rect(rows_r.shrink2(vec2(0.0, 1.0))), |ui| {
+                let lr = rows_r;
                 let hits: &[Hit] = fd.search.as_ref().map_or(&[], |s| s.hits.as_slice());
                 if hits.is_empty() {
                     let msg = match &fd.search {
@@ -632,10 +739,11 @@ impl QuokkaApp {
                 }
                 let mut clicked = None;
                 let mut row_act = None;
+                ui.spacing_mut().scroll.kinetic.rubber_band = false;
                 let out = sa.show_rows(ui, ROW, hits.len(), |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for i in range {
-                        let h = &hits[i];
+                        let Some(h) = fd.order.get(i).and_then(|&o| hits.get(o)) else { continue };
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
                         let p = ui.painter();
                         if i == fd.sel {
@@ -646,6 +754,7 @@ impl QuokkaApp {
                         let cy = rect.center().y;
                         let name = h.name();
                         let ir = Rect::from_center_size(pos2(rect.left() + PAD + 8.0, cy), vec2(16.0, 16.0));
+                        let name_left = ir.right() + 8.0;
                         if h.is_dir {
                             icons::folder(p, ir);
                         } else {
@@ -656,15 +765,18 @@ impl QuokkaApp {
                             );
                         }
                         let small = regular(12.5);
-                        let size_x = rect.right() - PAD;
+                        let [name_x, folder_x, type_x, size_x, date_x] = result_column_x(rect.left(), rect.right(), PAD);
+                        let loc = elide_left(p, &h.location(), &small, folder_x.1 - folder_x.0);
+                        p.text(pos2(folder_x.0, cy), Align2::LEFT_CENTER, loc, small.clone(), MUTED());
+                        let ty = elide_right(p, &h.type_name(), &small, type_x.1 - type_x.0);
+                        p.text(pos2(type_x.0, cy), Align2::LEFT_CENTER, ty, small.clone(), MUTED());
                         if !h.is_dir {
-                            p.text(pos2(size_x, cy), Align2::RIGHT_CENTER, format_size(h.size), small.clone(), MUTED());
+                            p.text(pos2(size_x.1, cy), Align2::RIGHT_CENTER, format_size(h.size), small.clone(), MUTED());
                         }
-                        let loc = elide_left(p, &h.location(), &small, rect.width() * 0.38);
-                        let loc_r = p.text(pos2(size_x - 78.0, cy), Align2::RIGHT_CENTER, loc, small, MUTED());
-                        let clip = Rect::from_min_max(pos2(ir.right() + 8.0, rect.top()), pos2(loc_r.left() - 14.0, rect.bottom()));
+                        p.text(pos2(date_x.0, cy), Align2::LEFT_CENTER, format_time(h.modified), small, MUTED());
+                        let clip = Rect::from_min_max(pos2(name_x.0 - 4.0, rect.top()), pos2(name_x.1, rect.bottom()));
                         let pc = p.with_clip_rect(clip);
-                        let mut end = pc.text(pos2(clip.left(), cy), Align2::LEFT_CENTER, &name, regular(13.5), TEXT()).right();
+                        let mut end = pc.text(pos2(name_left, cy), Align2::LEFT_CENTER, &name, regular(13.5), TEXT()).right();
                         if h.inner.is_some() {
                             end = pc.text(pos2(end + 8.0, cy), Align2::LEFT_CENTER, tr!("в архиве", "in archive"), regular(12.0), ORANGE).right();
                         }
@@ -820,6 +932,7 @@ impl QuokkaApp {
                         fd.search_label = label;
                         fd.error = None;
                         fd.sel = 0;
+                        fd.forget_order();
                         fd.preview_key = None;
                         fd.list_off = 0.0;
                         fd.scroll_to_sel = true;
@@ -850,6 +963,7 @@ impl QuokkaApp {
                 fd.search = None;
                 fd.error = None;
                 fd.sel = 0;
+                fd.forget_order();
                 fd.focus_mask = true;
                 true
             }

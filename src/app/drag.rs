@@ -1,6 +1,5 @@
 //! File drag and drop: between the panes, onto folders, out to other apps and in
-//! from them. Ctrl — copy, Shift — move, no key — move within one drive and copy
-//! between drives (as in Explorer).
+//! from them. A drop copies; Shift moves (see `quokka_domain::transfer`).
 
 use quokka_domain::{tr, trf};
 use super::*;
@@ -70,7 +69,7 @@ impl QuokkaApp {
     }
 
     fn drop_files(&mut self, sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool) {
-        let mv = !sources.iter().any(|s| quokka_infra::archive::is_member(s)) && dnd::is_move(ctrl, shift, &sources, &dest);
+        let mv = !sources.iter().any(|s| quokka_infra::archive::is_member(s)) && dnd::is_move(ctrl, shift);
         let overwrite = false;
         self.enqueue(if mv { OpSpec::Move { sources, dest, overwrite } } else { OpSpec::Copy { sources, dest, overwrite } });
     }
@@ -84,9 +83,11 @@ impl QuokkaApp {
         }
         let (down, pos, mods) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers));
         if down {
-            // left the window (or reached its edge — a maximized window has nowhere else
-            // to go): hand the drag over to the OS so it can land in Explorer etc.
-            let outside = pos.map_or(true, |p| !ctx.content_rect().shrink(6.0).contains(p));
+            // left the window, reached its edge (a maximized window has nowhere else to
+            // go) or is over another program's window lying on top of this one, or over
+            // the taskbar: hand the drag over to the OS so it can land in Explorer etc.
+            let outside = pos.map_or(true, |p| !ctx.content_rect().shrink(6.0).contains(p))
+                || dnd::cursor_over_other_window(self.hwnd);
             if outside && self.hwnd != 0 && cfg!(windows) {
                 let d = self.file_drag.take().expect("checked above");
                 if d.sources.iter().any(|s| quokka_infra::archive::is_member(s)) {
@@ -97,7 +98,7 @@ impl QuokkaApp {
                     self.toast(tr!("Файлы с сервера сначала скопируйте на диск (F5)", "Copy server files to a local disk first (F5)"), false);
                     return;
                 }
-                dnd::drag_out(self.hwnd, &d.sources);
+                dnd::drag_out(self.hwnd, &d.sources, dnd::is_move(mods.command, mods.shift));
                 self.release_pointer = true;
                 self.reload_all();
                 ctx.request_repaint();
@@ -105,7 +106,7 @@ impl QuokkaApp {
             }
             if let Some(pos) = pos {
                 let t = self.drop_target(pos, &d.sources);
-                let mv = t.as_ref().map(|t| !d.sources.iter().any(|s| quokka_infra::archive::is_member(s)) && dnd::is_move(mods.command, mods.shift, &d.sources, &t.dest));
+                let mv = t.as_ref().map(|_| !d.sources.iter().any(|s| quokka_infra::archive::is_member(s)) && dnd::is_move(mods.command, mods.shift));
                 ctx.set_cursor_icon(match (&t, mv) {
                     (Some(t), Some(true)) if t.ok => CursorIcon::Move,
                     (Some(t), Some(false)) if t.ok => CursorIcon::Copy,
@@ -158,7 +159,7 @@ impl QuokkaApp {
             }
         } else if self.idle() {
             let t = self.drop_target(pos, &hovered);
-            let mv = t.as_ref().map(|t| dnd::is_move(ctrl, shift, &hovered, &t.dest));
+            let mv = t.as_ref().map(|_| dnd::is_move(ctrl, shift));
             paint(ctx, pos, &hovered, t.as_ref(), mv);
             // keys and cursor are polled: keep the hint up to date
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -188,7 +189,7 @@ fn paint(ctx: &egui::Context, pos: Pos2, sources: &[PathBuf], target: Option<&Ta
         }
         _ => trf!("{} — сюда нельзя", "{} — cannot drop here", what(sources)),
     };
-    let hint = tr!("Ctrl — копировать · Shift — переместить", "Ctrl — copy · Shift — move");
+    let hint = tr!("Shift — переместить", "Shift — move");
     let g1 = p.layout_no_wrap(title, semibold(14.0), if ok { TEXT() } else { MUTED() });
     let g2 = p.layout_no_wrap(hint.into(), regular(12.5), MUTED());
     let w = g1.size().x.max(g2.size().x) + 24.0;

@@ -23,7 +23,8 @@ quokka-infra = { path = "crates/infra" }
 # glow (OpenGL) as before 0.37, which switched the default renderer to wgpu
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
 chrono = { workspace = true }
-resvg = { version = "0.50", default-features = false }
+# text and gzip support for previewing SVG files (system fonts are loaded on first use)
+resvg = { version = "0.50", default-features = false, features = ["svgz", "text", "system-fonts"] }
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "ico"] }
 

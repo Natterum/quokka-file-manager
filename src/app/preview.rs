@@ -206,6 +206,14 @@ pub(super) fn load(
     if cancel.load(Ordering::Relaxed) {
         return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
     }
+    if is_vector_extension(&ext) {
+        let (pixels, dimensions) = render_svg(&data, max_side)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let info = format!("{} · SVG", format_size(total));
+        return Ok((Content::Photo { pixels, dimensions }, info));
+    }
     if photo {
         use image::ImageDecoder;
         let mut reader =
@@ -272,7 +280,47 @@ fn unsupported_text_preview() -> std::io::Error {
 }
 
 pub(super) fn is_photo_extension(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico")
+    matches!(ext, "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico") || is_vector_extension(ext)
+}
+
+/// Vector drawings shown as a picture (their source opens with F4).
+pub(super) fn is_vector_extension(ext: &str) -> bool {
+    matches!(ext, "svg" | "svgz")
+}
+
+/// System fonts for text in SVG drawings: read once, on the first drawing that needs them.
+fn svg_fonts() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONTS: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+/// Rasterise an SVG (or gzip-compressed SVGZ) drawing. Small drawings such as icons
+/// are drawn larger so they stay sharp when fitted to the window; the longest side
+/// never exceeds `max_side`. Returns the pixels and the drawing's own size.
+fn render_svg(data: &[u8], max_side: u32) -> Result<(egui::ColorImage, (u32, u32)), Box<dyn std::error::Error>> {
+    use resvg::{tiny_skia, usvg};
+    let needs_fonts = data.windows(5).any(|w| w == b"<text") || data.starts_with(&[0x1f, 0x8b]);
+    let mut opt = usvg::Options::default();
+    if needs_fonts {
+        opt.fontdb = svg_fonts();
+    }
+    let tree = usvg::Tree::from_data(data, &opt)?;
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    let longest = w.max(h).max(1.0);
+    let target = longest.max(1024.0).min(max_side.max(1) as f32);
+    let scale = target / longest;
+    let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let mut pixmap = tiny_skia::Pixmap::new(pw, ph).ok_or("invalid SVG size")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let pixels = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
+    Ok((pixels, (w.round() as u32, h.round() as u32)))
 }
 
 pub(super) fn is_text_extension(ext: &str) -> bool {
@@ -291,7 +339,6 @@ pub(super) fn is_text_extension(ext: &str) -> bool {
             | "xml"
             | "html"
             | "htm"
-            | "svg"
             | "css"
             | "scss"
             | "sass"
@@ -425,6 +472,28 @@ mod tests {
         fs::write(&path, b"invalid image").unwrap();
         assert!(load(&path, &cancel, 4096).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn svg_is_drawn_as_a_picture() {
+        let path = std::env::temp_dir().join(format!("quokka-preview-{}.svg", std::process::id()));
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#f00"/></svg>"##).unwrap();
+        let cancel = AtomicBool::new(false);
+        match load(&path, &cancel, 4096).unwrap().0 {
+            Content::Photo { pixels, dimensions } => {
+                assert_eq!(dimensions, (20, 10), "the drawing's own size is reported");
+                assert_eq!(pixels.size, [1024, 512], "small drawings are drawn large to stay sharp");
+                assert_eq!(pixels.pixels[0], egui::Color32::RED);
+            }
+            _ => panic!("expected a picture"),
+        }
+        match load(&path, &cancel, 256).unwrap().0 {
+            Content::Photo { pixels, .. } => assert_eq!(pixels.size, [256, 128], "never above the limit"),
+            _ => panic!("expected a picture"),
+        }
+        fs::write(&path, "<svg").unwrap();
+        assert!(load(&path, &cancel, 4096).is_err(), "broken SVG");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

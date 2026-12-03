@@ -555,6 +555,34 @@ pub(crate) fn waker(ctx: &egui::Context) -> Waker {
     Waker::new(move || ctx.request_repaint())
 }
 
+/// Whether the last new archive went to the active panel (else to the other one).
+fn zip_here_id() -> Id {
+    Id::unique("zip-here")
+}
+
+/// `text` (a path typed in a dialog) moved to `dir`, keeping its file name.
+fn with_folder(text: &str, dir: &Path) -> String {
+    let t = text.trim();
+    let name = t.rsplit(['\\', '/']).next().unwrap_or(t);
+    if dir.as_os_str().is_empty() { name.to_string() } else { dir.join(name).display().to_string() }
+}
+
+/// "This panel / Other panel" switch for a path typed in a dialog. Highlights the
+/// panel whose folder `text` is in; returns the folder picked this frame.
+fn panel_choice(ui: &mut Ui, text: &str, here: &Path, other: Option<&Path>) -> Option<PathBuf> {
+    let other = other?;
+    let parent = Path::new(text.trim()).parent().map(Path::to_path_buf).unwrap_or_default();
+    let sel = if parent == here { 0 } else if parent == other { 1 } else { usize::MAX };
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr!("Куда", "Where")).size(13.0).color(TEXT_SOFT()));
+        ui.add_space(6.0);
+        let items = [tr!("В эту панель", "To this panel"), tr!("В другую панель", "To the other panel")];
+        picked = segmented(ui, &items, sel).map(|i| if i == 0 { here.to_path_buf() } else { other.to_path_buf() });
+    });
+    picked
+}
+
 fn path_edit_id(idx: usize) -> Id {
     Id::unique(("path-edit", idx))
 }
@@ -849,6 +877,18 @@ impl QuokkaApp {
 
     fn other_path(&self) -> PathBuf {
         self.sides[1 - self.active].panel().path.clone()
+    }
+
+    /// Folders a new archive or converted images can be written to: the active
+    /// panel's and, when it is a different local folder, the other panel's.
+    fn output_dirs(&self) -> (PathBuf, Option<PathBuf>) {
+        let here = self.ap_ref().path.clone();
+        let other = self.other_path();
+        let usable = !other.as_os_str().is_empty()
+            && other != here
+            && !is_remote(&other)
+            && quokka_infra::archive::location(&other).is_none();
+        (here, usable.then_some(other))
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -1486,8 +1526,11 @@ impl QuokkaApp {
                 };
                 let base = if base.is_empty() { tr!("Архив", "Archive").to_string() } else { base };
                 let name = format!("{base}.zip");
-                // like F5: the archive goes to the other panel
-                let dir = self.dest_dir();
+                // this panel or, like F5, the other one — whichever was chosen last time
+                let dir = match self.output_dirs().1 {
+                    Some(other) if !ctx.data(|d| d.get_temp::<bool>(zip_here_id())).unwrap_or(false) => other,
+                    _ => self.ap_ref().path.clone(),
+                };
                 let text = if dir.as_os_str().is_empty() { name } else { dir.join(name).display().to_string() };
                 let label = trf!("Будет упаковано: {}", "Will be packed: {}", items_text(sources.len() as u64));
                 self.modal = Modal::Input {
@@ -2806,6 +2849,14 @@ impl QuokkaApp {
                     }
                     if out.response.lost_focus() && enter {
                         submit = true;
+                    }
+                    if matches!(kind, InputKind::Zip(_)) {
+                        let (here, other) = self.output_dirs();
+                        ui.add_space(10.0);
+                        if let Some(dir) = panel_choice(ui, text, &here, other.as_deref()) {
+                            *text = with_folder(text, &dir);
+                            ctx.data_mut(|d| d.insert_temp(zip_here_id(), dir == here));
+                        }
                     }
                     if let Some(e) = error {
                         ui.add_space(4.0);
@@ -4290,6 +4341,10 @@ fn table_content(ui: &mut Ui, panel: &mut Panel, active: bool, idx: usize, rect:
     let sa_out = ui
         .scope_builder(eframe::egui::UiBuilder::new().max_rect(rows_r), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            // No spring past the edge: the bounds egui checks are last frame's, so a jump
+            // into a longer list (e.g. "Go to file" from search while the folder was
+            // loading) would count as overscroll and animate away from the file.
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
             sa.show_rows(ui, ROW_H, n, |ui, range| {
                 for i in range {
                     let e = panel.all[panel.visible[i]].clone();

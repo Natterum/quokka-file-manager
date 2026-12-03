@@ -159,9 +159,15 @@ impl QuokkaApp {
             return;
         }
         let opts = ctx.data(|d| d.get_temp::<ConvertOptions>(Id::unique("convert-opts"))).unwrap_or_default();
-        // by default the results go next to the originals; «В папку» offers the other panel, like F5
+        // by default the results go next to the originals; the last choice of panel is kept
         let to_folder = ctx.data(|d| d.get_temp::<bool>(Id::unique("convert-to-folder"))).unwrap_or(false);
-        let dest = self.dest_dir().display().to_string();
+        let to_other = ctx.data(|d| d.get_temp::<bool>(Id::unique("convert-to-other"))).unwrap_or(true);
+        let dest = match self.output_dirs() {
+            (_, Some(other)) if to_other => other,
+            (here, _) => here,
+        }
+        .display()
+        .to_string();
         let key = size_key(&opts);
         self.modal = Modal::Convert(Box::new(ConvertDialog {
             sources,
@@ -261,9 +267,26 @@ impl QuokkaApp {
 
             // ── where the results go
             section(ui, tr!("Куда сохранять", "Save to"));
+            let (here, other) = self.output_dirs();
+            let chosen = PathBuf::from(d.dest.trim());
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.to_folder, false, tr!("Рядом с исходными", "Next to the originals"));
-                ui.radio_value(&mut d.to_folder, true, tr!("В папку", "To folder"));
+                if ui.radio(!d.to_folder, tr!("Рядом с исходными", "Next to the originals")).clicked() {
+                    d.to_folder = false;
+                }
+                let here_on = d.to_folder && chosen == here;
+                if ui.radio(here_on, tr!("В эту панель", "To this panel")).on_hover_text(here.display().to_string()).clicked() {
+                    d.to_folder = true;
+                    d.dest = here.display().to_string();
+                    ctx.data_mut(|m| m.insert_temp(Id::unique("convert-to-other"), false));
+                }
+                if let Some(other) = &other {
+                    let other_on = d.to_folder && chosen == *other;
+                    if ui.radio(other_on, tr!("В другую панель", "To the other panel")).on_hover_text(other.display().to_string()).clicked() {
+                        d.to_folder = true;
+                        d.dest = other.display().to_string();
+                        ctx.data_mut(|m| m.insert_temp(Id::unique("convert-to-other"), true));
+                    }
+                }
             });
             if d.to_folder {
                 let r = ui.add(egui::TextEdit::singleline(&mut d.dest).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)).font(regular(15.0)));
