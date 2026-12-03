@@ -74,3 +74,24 @@ macro_rules! trf {
         }
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `set` is not called here: the language is process-wide and other tests rely on
+    // the Russian default
+    #[test]
+    fn keys_round_trip() {
+        for l in Lang::ALL {
+            assert_eq!(Lang::from_key(l.key()), Some(l));
+            assert!(!l.native_name().is_empty());
+        }
+        assert_eq!(Lang::from_key("de"), None);
+        assert_eq!(Lang::from_key("EN"), None, "keys are exact");
+        assert_eq!(Lang::default(), Lang::Ru);
+        assert_eq!(get(), Lang::Ru);
+        assert_eq!(tr!("да", "yes"), "да");
+        assert_eq!(trf!("{} из {}", "{} of {}", 1, 2), "1 из 2");
+    }
+}

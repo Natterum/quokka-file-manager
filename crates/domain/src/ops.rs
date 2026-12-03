@@ -164,3 +164,62 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from("/b")));
     }
 }
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn kinds() {
+        let s = vec![p("/a/x")];
+        assert_eq!(OpSpec::Copy { sources: s.clone(), dest: p("/b"), overwrite: false }.kind(), OpKind::Copy);
+        assert_eq!(OpSpec::Move { sources: s.clone(), dest: p("/b"), overwrite: false }.kind(), OpKind::Move);
+        assert_eq!(OpSpec::Recycle { sources: s.clone() }.kind(), OpKind::Delete);
+        assert_eq!(OpSpec::Delete { sources: s.clone() }.kind(), OpKind::Delete);
+        assert_eq!(OpSpec::Restore { originals: s.clone() }.kind(), OpKind::Move);
+        assert_eq!(OpSpec::MoveBack { pairs: vec![(p("/b/x"), p("/a/x"))] }.kind(), OpKind::Move);
+        assert_eq!(OpSpec::Zip { sources: s.clone(), dest: p("/b/x.zip") }.kind(), OpKind::Archive);
+        assert_eq!(OpSpec::Unzip { archive: p("/b/x.zip"), dest: p("/c"), overwrite: false }.kind(), OpKind::Archive);
+        assert_eq!(OpSpec::ConvertImages { sources: s, dest: None, options: ConvertOptions::default() }.kind(), OpKind::Convert);
+    }
+
+    #[test]
+    fn titles_name_one_item_and_count_many() {
+        let one = OpSpec::Copy { sources: vec![p("/a/x.txt")], dest: p("/b/dst"), overwrite: false };
+        assert_eq!(one.title(), "Копирование «x.txt» в «dst»");
+        let many = OpSpec::Delete { sources: vec![p("/a/1"), p("/a/2"), p("/a/3"), p("/a/4"), p("/a/5")] };
+        assert_eq!(many.title(), "Удаление 5 элементов");
+        let zip = OpSpec::Zip { sources: vec![p("/a/1"), p("/a/2")], dest: p("/b/out.zip") };
+        assert_eq!(zip.title(), "Архивация 2 элемента в «out.zip»");
+        let root = OpSpec::Move { sources: vec![p("/a/x")], dest: p("/"), overwrite: false };
+        assert!(root.title().ends_with("в «/»"), "a root is shown by its path: {}", root.title());
+    }
+
+    #[test]
+    fn touched_dirs_per_operation() {
+        let del = OpSpec::Recycle { sources: vec![p("/a/x"), p("/a/y")] };
+        assert_eq!(del.touched_dirs(), vec![p("/"), p("/a")]);
+        let zip = OpSpec::Zip { sources: vec![p("/a/x")], dest: p("/b/out.zip") };
+        assert!(zip.touched_dirs().contains(&p("/b")));
+        assert!(!zip.touched_dirs().contains(&p("/a")), "sources are only read");
+        let back = OpSpec::MoveBack { pairs: vec![(p("/b/x"), p("/a/x"))] };
+        let dirs = back.touched_dirs();
+        assert!(dirs.contains(&p("/a")) && dirs.contains(&p("/b")));
+        let sorted = { let mut d = dirs.clone(); d.sort(); d.dedup(); d };
+        assert_eq!(dirs, sorted, "sorted and without duplicates");
+    }
+
+    #[test]
+    fn paths_of_unzip_and_move_back() {
+        let unzip = OpSpec::Unzip { archive: p("/a/x.zip"), dest: p("/b"), overwrite: true };
+        assert_eq!(unzip.paths(), vec![Path::new("/a/x.zip"), Path::new("/b")]);
+        let back = OpSpec::MoveBack { pairs: vec![(p("/b/x"), p("/a/x")), (p("/b/y"), p("/a/y"))] };
+        assert_eq!(back.paths().len(), 4);
+        let conv = OpSpec::ConvertImages { sources: vec![p("/a/x.png")], dest: None, options: ConvertOptions::default() };
+        assert_eq!(conv.paths(), vec![Path::new("/a/x.png")]);
+    }
+}

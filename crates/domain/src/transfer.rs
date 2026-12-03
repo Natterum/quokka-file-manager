@@ -71,3 +71,31 @@ mod tests {
         assert!(!can_drop(&v(r"C:\a\x"), Path::new("")), "This PC");
     }
 }
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    fn v(p: &str) -> Vec<PathBuf> {
+        vec![PathBuf::from(p)]
+    }
+
+    #[test]
+    fn remote_drops_move_only_within_one_server() {
+        let src = v("sftp://bob@h/home/bob/a.txt");
+        assert!(is_move(false, false, &src, Path::new("sftp://bob@h/tmp")), "same server — rename");
+        assert!(!is_move(false, false, &src, Path::new("sftp://bob@other/tmp")), "other server — copy");
+        assert!(!is_move(false, false, &src, Path::new("sftp://eve@h/tmp")), "other account — copy");
+        assert!(!is_move(false, false, &src, Path::new("/tmp")), "download — copy");
+        assert!(!is_move(false, false, &v("/home/a.txt"), Path::new("sftp://bob@h/tmp")), "upload — copy");
+        assert!(is_move(false, true, &src, Path::new("/tmp")), "Shift still forces a move");
+        assert!(!is_move(false, false, &[], Path::new("/tmp")), "nothing to drop");
+    }
+
+    #[test]
+    fn volumes() {
+        assert!(same_volume(Path::new("/a"), Path::new("/b/c")));
+        assert!(!same_volume(Path::new("a/b"), Path::new("a/c")), "relative paths have no volume");
+        assert!(!can_drop(&[], Path::new("/b")));
+    }
+}

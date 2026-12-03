@@ -45,3 +45,32 @@ impl FileKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions() {
+        assert_eq!(ext_of("photo.JPG"), "jpg");
+        assert_eq!(ext_of("archive.tar.gz"), "gz");
+        assert_eq!(ext_of(".gitignore"), "");
+        assert_eq!(ext_of("README"), "");
+        assert_eq!(ext_of("trailing."), "");
+    }
+
+    #[test]
+    fn kinds_from_names() {
+        assert_eq!(FileKind::from_name("a.PNG"), FileKind::Image);
+        assert_eq!(FileKind::from_name("song.flac"), FileKind::Audio);
+        assert_eq!(FileKind::from_name("clip.mkv"), FileKind::Video);
+        assert_eq!(FileKind::from_name("report.docx"), FileKind::Document);
+        assert_eq!(FileKind::from_name("backup.7z"), FileKind::Archive);
+        assert_eq!(FileKind::from_name("main.rs"), FileKind::Code);
+        assert_eq!(FileKind::from_name("Cargo.lock"), FileKind::Code);
+        assert_eq!(FileKind::from_name("setup.exe"), FileKind::Executable);
+        assert_eq!(FileKind::from_name("data.xyz"), FileKind::Other);
+        assert_eq!(FileKind::from_name("Makefile"), FileKind::Other);
+        assert_eq!(FileKind::from_name(".bashrc"), FileKind::Other);
+    }
+}

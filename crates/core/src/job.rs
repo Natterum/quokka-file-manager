@@ -142,3 +142,95 @@ pub fn panic_text(e: &Box<dyn std::any::Any + Send>) -> String {
         .or_else(|| e.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| tr!("неизвестная ошибка", "unknown error").into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn finish(job: &mut Job) {
+        for _ in 0..500 {
+            job.poll();
+            if job.finished.is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("job did not finish");
+    }
+
+    #[test]
+    fn reports_progress_result_and_moved_items() {
+        let mut job = Job::spawn("t".into(), true, Waker::noop(), |rep| {
+            rep.total = 10;
+            rep.done = 4;
+            rep.current = "a.txt".into();
+            rep.tick(true);
+            rep.moved.push((PathBuf::from("/a/x"), PathBuf::from("/b/x")));
+            Ok("готово".into())
+        });
+        finish(&mut job);
+        assert_eq!(job.finished, Some(Ok("готово".into())));
+        assert_eq!((job.done, job.total, job.current.as_str()), (4, 10, "a.txt"));
+        assert!((job.fraction() - 0.4).abs() < 1e-6);
+        assert_eq!(job.moved, vec![(PathBuf::from("/a/x"), PathBuf::from("/b/x"))]);
+    }
+
+    #[test]
+    fn a_panic_becomes_an_error_and_keeps_partial_moves() {
+        let mut job = Job::spawn("t".into(), false, Waker::noop(), |rep| {
+            rep.moved.push((PathBuf::from("/a"), PathBuf::from("/b")));
+            panic!("boom");
+        });
+        finish(&mut job);
+        let err = job.finished.clone().unwrap().unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        assert_eq!(job.moved.len(), 1, "a partial move can still be undone");
+    }
+
+    #[test]
+    fn cancellation_is_seen_by_the_worker() {
+        let mut job = Job::spawn("t".into(), false, Waker::noop(), |rep| {
+            for _ in 0..1000 {
+                if let Err(e) = rep.check() {
+                    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+                    return Err(e.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok("not cancelled".into())
+        });
+        job.cancel.store(true, Ordering::Relaxed);
+        finish(&mut job);
+        assert!(job.finished.clone().unwrap().is_err());
+    }
+
+    #[test]
+    fn fraction_is_clamped() {
+        let mut job = Job::spawn("t".into(), false, Waker::noop(), |_| Ok(String::new()));
+        assert_eq!(job.fraction(), 0.0, "nothing to do yet");
+        job.total = 10;
+        job.done = 25;
+        assert_eq!(job.fraction(), 1.0);
+        finish(&mut job);
+    }
+
+    #[test]
+    fn wakes_the_ui_when_done() {
+        let woke = Arc::new(AtomicBool::new(false));
+        let flag = woke.clone();
+        let mut job = Job::spawn("t".into(), false, Waker::new(move || flag.store(true, Ordering::Relaxed)), |_| Ok(String::new()));
+        finish(&mut job);
+        assert!(woke.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn panic_text_reads_both_string_kinds() {
+        let a: Box<dyn std::any::Any + Send> = Box::new("static");
+        let b: Box<dyn std::any::Any + Send> = Box::new(String::from("owned"));
+        let c: Box<dyn std::any::Any + Send> = Box::new(42);
+        assert_eq!(panic_text(&a), "static");
+        assert_eq!(panic_text(&b), "owned");
+        assert!(!panic_text(&c).is_empty());
+    }
+}

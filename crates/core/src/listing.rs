@@ -173,3 +173,87 @@ pub fn probe_dir(services: &Services, dir: &std::path::Path, timeout: Duration) 
     });
     rx.recv_timeout(timeout).unwrap_or(Ok(()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeFs;
+    use std::path::Path;
+
+    fn list(fs: &std::sync::Arc<FakeFs>, source: Source) -> Loaded {
+        let req = Request { source, show_hidden: false, sort: SortKey::Name, asc: true };
+        start(&fs.services(), req).wait(Duration::from_secs(5)).expect("listing timed out")
+    }
+
+    fn names(l: &Loaded) -> Vec<&str> {
+        l.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn folder_listing_counts_and_sorts() {
+        let fs = FakeFs::new();
+        fs.file("/d/b.txt", 10);
+        fs.file("/d/a.txt", 5);
+        fs.file("/d/sub/x.bin", 100);
+        let l = list(&fs, Source::Dir("/d".into()));
+        assert_eq!(names(&l), vec!["..", "sub", "a.txt", "b.txt"], "parent first, then folders");
+        assert_eq!((l.dirs, l.files, l.bytes), (1, 2, 15), "sizes inside subfolders are not counted");
+        assert_eq!(l.disk, Some((100, 50)));
+        assert_eq!(l.sort, Some((SortKey::Name, true)));
+        assert!(l.error.is_none());
+    }
+
+    #[test]
+    fn missing_folder_reports_an_error() {
+        let fs = FakeFs::new();
+        let l = list(&fs, Source::Dir("/nope".into()));
+        assert!(l.error.is_some());
+        assert_eq!(names(&l), vec![".."], "the way back is still there");
+    }
+
+    #[test]
+    fn this_pc_lists_drives() {
+        let fs = FakeFs::new();
+        let l = list(&fs, Source::Pc);
+        assert_eq!(l.entries.len(), 1);
+        assert!(l.entries[0].is_drive);
+        assert_eq!((l.entries[0].size, l.dirs), (100, 1));
+    }
+
+    #[test]
+    fn search_results_are_named_relative_to_the_root() {
+        let fs = FakeFs::new();
+        fs.file("/r/a/hit.txt", 3);
+        fs.file("/r/hit.md", 4);
+        let paths = vec![PathBuf::from("/r/a/hit.txt"), PathBuf::from("/r/hit.md"), PathBuf::from("/r/gone.txt")];
+        let l = list(&fs, Source::Results { root: "/r".into(), paths });
+        let rel_a = Path::new("/r/a/hit.txt").strip_prefix("/r").unwrap().display().to_string();
+        assert_eq!(names(&l), vec!["..", rel_a.as_str(), "hit.md"], "vanished results are skipped");
+        assert_eq!(l.entries[0].path, PathBuf::from("/r"), ".. leads back to the search root");
+        assert_eq!((l.files, l.bytes), (2, 7));
+    }
+
+    #[test]
+    fn dropping_a_pending_listing_cancels_it() {
+        let fs = FakeFs::new();
+        fs.file("/d/a", 1);
+        fs.set_delay(Duration::from_secs(10));
+        let req = Request { source: Source::Dir("/d".into()), show_hidden: false, sort: SortKey::Name, asc: true };
+        let t0 = Instant::now();
+        let mut p = start(&fs.services(), req);
+        assert!(p.try_take().is_none(), "still loading");
+        assert!(p.wait(Duration::from_millis(20)).is_none());
+        drop(p);
+        // the worker sees the flag within a few ms; nothing to observe but that the test ends quickly
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn probe_reports_missing_folders() {
+        let fs = FakeFs::new();
+        fs.file("/d/a", 1);
+        let s = fs.services();
+        assert!(probe_dir(&s, Path::new("/d"), Duration::from_secs(5)).is_ok());
+        assert!(probe_dir(&s, Path::new("/missing"), Duration::from_secs(5)).is_err());
+    }
+}

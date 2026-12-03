@@ -33,3 +33,29 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
         None => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_labels() {
+        assert_eq!(root_label(Path::new("/")), "/");
+        assert_eq!(root_label(Path::new("mtp://Pixel 7/")), "Pixel 7");
+        #[cfg(windows)]
+        {
+            assert_eq!(root_label(Path::new(r"C:\")), "C:");
+            assert_eq!(root_label(Path::new(r"\server\share\")), r"\server\share");
+        }
+    }
+
+    #[test]
+    fn parents() {
+        assert_eq!(parent_of(Path::new("")), None, "nothing above This PC");
+        assert_eq!(parent_of(Path::new("sftp://u@h/a/b")), Some(PathBuf::from("sftp://u@h/a")));
+        assert_eq!(parent_of(Path::new("sftp://u@h/")), Some(PathBuf::new()), "server root → This PC");
+        assert_eq!(parent_of(Path::new("/a/b")), Some(PathBuf::from("/a")));
+        #[cfg(windows)]
+        assert_eq!(parent_of(Path::new(r"C:\")), Some(PathBuf::new()), "drive root → This PC");
+    }
+}
