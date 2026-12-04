@@ -2,6 +2,9 @@
 //! Explorer (or any other app that accepts files), and reading the cursor position
 //! and modifier keys during a drag that started in another program — the window gets
 //! no mouse events then.
+//!
+//! An outgoing drag copies unless it may move (Shift held when it started): the
+//! drop target only gets to choose among the effects the source allows.
 
 #[cfg(windows)]
 mod imp {
@@ -13,7 +16,7 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{CIDLData_CreateFromIDArray, ILFree, SHDoDragDrop, SHParseDisplayName};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
 
     #[repr(C)]
     struct UnknownVtbl {
@@ -25,7 +28,8 @@ mod imp {
     /// Start a shell drag of `paths` and block until it ends (the OS runs its own
     /// message loop meanwhile). Returns false if nothing could be dragged. The drop
     /// target does the copy or move itself, so the caller only needs to refresh.
-    pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> bool {
+    /// Without `allow_move` the target can only copy (or make a shortcut).
+    pub fn drag_out(hwnd: isize, paths: &[PathBuf], allow_move: bool) -> bool {
         unsafe {
             let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
             for p in paths {
@@ -50,10 +54,10 @@ mod imp {
                     &mut data,
                 );
                 if hr >= 0 && !data.is_null() {
-                    let allowed: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+                    let allowed: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_LINK | if allow_move { DROPEFFECT_MOVE } else { 0 };
                     let mut effect: DROPEFFECT = 0;
                     // no IDropSource: the shell supplies the standard one (Esc cancels,
-                    // Ctrl / Shift / Alt pick copy / move / shortcut)
+                    // Alt makes a shortcut)
                     ok = SHDoDragDrop(hwnd as HWND, data, std::ptr::null_mut(), allowed, &mut effect) >= 0;
                     let vtbl = *(data as *const *const UnknownVtbl);
                     ((*vtbl).release)(data);
@@ -77,6 +81,19 @@ mod imp {
         }
     }
 
+    /// Whether the cursor is over another program's window — one lying on top of
+    /// this window counts too, as does the taskbar.
+    pub fn cursor_over_other_window(hwnd: isize) -> bool {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return false;
+            }
+            let under = WindowFromPoint(pt);
+            !under.is_null() && GetAncestor(under, GA_ROOT) != hwnd as HWND
+        }
+    }
+
     /// (Ctrl, Shift) held right now, regardless of which window has focus.
     pub fn keys() -> (bool, bool) {
         unsafe {
@@ -89,7 +106,10 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use std::path::PathBuf;
-    pub fn drag_out(_hwnd: isize, _paths: &[PathBuf]) -> bool {
+    pub fn drag_out(_hwnd: isize, _paths: &[PathBuf], _allow_move: bool) -> bool {
+        false
+    }
+    pub fn cursor_over_other_window(_hwnd: isize) -> bool {
         false
     }
     pub fn cursor_in_client(_hwnd: isize) -> Option<(f32, f32)> {
@@ -100,4 +120,4 @@ mod imp {
     }
 }
 
-pub use imp::{cursor_in_client, drag_out, keys};
+pub use imp::{cursor_in_client, cursor_over_other_window, drag_out, keys};

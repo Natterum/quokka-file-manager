@@ -8,7 +8,7 @@ regex = "1"
 
 [package]
 name = "quokka-file-manager"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Quokka — a dual-pane file manager with F1–F12 hotkeys"
 
@@ -23,7 +23,8 @@ quokka-infra = { path = "crates/infra" }
 # glow (OpenGL) as before 0.37, which switched the default renderer to wgpu
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
 chrono = { workspace = true }
-resvg = { version = "0.50", default-features = false }
+# text and gzip support for previewing SVG files (system fonts are loaded on first use)
+resvg = { version = "0.50", default-features = false, features = ["svgz", "text", "system-fonts"] }
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "ico"] }
 
@@ -31,6 +32,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 winresource = "0.1"
+
+# Debug builds keep our own code unoptimised for fast rebuilds, but optimise the
+# dependencies: image decoding (png, jpeg, webp) and resvg are ~20x slower at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

@@ -74,6 +74,17 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Lower-case extension of the shown name; empty for folders.
+    pub fn ext(&self) -> String {
+        if self.is_dir { String::new() } else { quokka_domain::kind::ext_of(&self.name()) }
+    }
+
+    /// Explorer-style type description ("Текстовый документ", "Папка с файлами").
+    pub fn type_name(&self) -> std::sync::Arc<str> {
+        let ext = self.ext();
+        quokka_domain::entry::type_name(&ext, quokka_domain::FileKind::from_ext(&ext), self.is_dir)
+    }
+
     /// Name shown in the list: the file name, or the last part of the archive entry.
     pub fn name(&self) -> String {
         match &self.inner {
@@ -645,9 +656,77 @@ impl Worker {
     }
 }
 
+/// Column the result list can be sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HitSort {
+    Name,
+    Folder,
+    Type,
+    Size,
+    Modified,
+}
+
+/// Indices of `hits` in display order. Folders come before files (as in a panel);
+/// ties are broken by name and then by arrival order, so the list does not jump
+/// around while new results stream in.
+pub fn sort_hits(hits: &[Hit], key: HitSort, asc: bool) -> Vec<usize> {
+    use std::cmp::Ordering;
+    let names: Vec<String> = hits.iter().map(|h| h.name().to_lowercase()).collect();
+    let extra: Vec<String> = match key {
+        HitSort::Folder => hits.iter().map(|h| h.location().to_lowercase()).collect(),
+        HitSort::Type => hits.iter().map(|h| h.type_name().to_lowercase()).collect(),
+        _ => Vec::new(),
+    };
+    let mut order: Vec<usize> = (0..hits.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (ha, hb) = (&hits[a], &hits[b]);
+        let by_key = match key {
+            HitSort::Name => Ordering::Equal,
+            HitSort::Folder | HitSort::Type => extra[a].cmp(&extra[b]),
+            HitSort::Size => ha.size.cmp(&hb.size),
+            HitSort::Modified => ha.modified.cmp(&hb.modified),
+        };
+        let o = by_key.then_with(|| names[a].cmp(&names[b]));
+        let o = if asc { o } else { o.reverse() };
+        hb.is_dir.cmp(&ha.is_dir).then(o).then(a.cmp(&b))
+    });
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit(path: &str, is_dir: bool, size: u64, secs: u64) -> Hit {
+        Hit { path: PathBuf::from(path), inner: None, is_dir, size, modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)), snippet: None }
+    }
+
+    #[test]
+    fn sorting_results_by_column() {
+        let hits = vec![
+            hit("/z/b.txt", false, 30, 2),
+            hit("/a/A.png", false, 10, 3),
+            hit("/m/dir", true, 0, 1),
+            hit("/a/c.txt", false, 20, 1),
+        ];
+        assert_eq!(sort_hits(&hits, HitSort::Name, true), vec![2, 1, 0, 3], "folders first, case-insensitive");
+        assert_eq!(sort_hits(&hits, HitSort::Name, false), vec![2, 3, 0, 1], "folders stay first when reversed");
+        assert_eq!(sort_hits(&hits, HitSort::Size, true), vec![2, 1, 3, 0]);
+        assert_eq!(sort_hits(&hits, HitSort::Modified, false), vec![2, 1, 0, 3]);
+        let by_folder = sort_hits(&hits, HitSort::Folder, true);
+        assert_eq!(&by_folder[1..], &[1, 3, 0], "same folder — by name");
+        let by_type = sort_hits(&hits, HitSort::Type, true);
+        assert_eq!(by_type[0], 2);
+        assert_eq!(hits[by_type[2]].ext(), hits[by_type[3]].ext(), "same type stays together");
+        assert!(sort_hits(&[], HitSort::Size, true).is_empty());
+    }
+
+    #[test]
+    fn equal_keys_keep_arrival_order() {
+        let hits = vec![hit("/x/a.txt", false, 1, 1), hit("/y/a.txt", false, 1, 1)];
+        assert_eq!(sort_hits(&hits, HitSort::Size, true), vec![0, 1]);
+        assert_eq!(sort_hits(&hits, HitSort::Name, false), vec![0, 1]);
+    }
 
     fn names(mask: &str) -> NameMatcher {
         NameMatcher::new(mask, false, false).unwrap()

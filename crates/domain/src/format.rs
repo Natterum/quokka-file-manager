@@ -72,3 +72,60 @@ pub fn hex_dump(data: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn russian_plural_forms() {
+        let f = |n| plural(n, "файл", "файла", "файлов");
+        for n in [1, 21, 101, 1001] {
+            assert_eq!(f(n), "файл", "{n}");
+        }
+        for n in [2, 3, 4, 22, 34, 102] {
+            assert_eq!(f(n), "файла", "{n}");
+        }
+        for n in [0, 5, 11, 12, 13, 14, 19, 20, 111, 112, 114] {
+            assert_eq!(f(n), "файлов", "{n}");
+        }
+    }
+
+    // the interface language defaults to Russian and no test in this crate changes it
+    #[test]
+    fn sizes_use_three_significant_digits() {
+        assert_eq!(format_size(0), "0 Б");
+        assert_eq!(format_size(1023), "1023 Б");
+        assert_eq!(format_size(1024), "1.00 КБ");
+        assert_eq!(format_size(1536), "1.50 КБ");
+        assert_eq!(format_size(10 * 1024), "10.0 КБ");
+        assert_eq!(format_size(100 * 1024), "100 КБ");
+        assert_eq!(format_size(1024 * 1024), "1.00 МБ");
+        assert_eq!(format_size(5 * 1024u64.pow(3)), "5.00 ГБ");
+        assert_eq!(format_size(2 * 1024u64.pow(4)), "2.00 ТБ");
+        assert_eq!(format_size(2048 * 1024u64.pow(5)), "2048 ПБ", "no unit past PB");
+        assert_eq!(items_text(1), "1 элемент");
+        assert_eq!(items_text(3), "3 элемента");
+        assert_eq!(items_text(11), "11 элементов");
+    }
+
+    #[test]
+    fn missing_time_is_a_dash() {
+        assert_eq!(format_time(None), "—");
+        assert!(!format_time(Some(SystemTime::now())).is_empty());
+    }
+
+    #[test]
+    fn hex_dump_rows() {
+        assert_eq!(hex_dump(&[]), "");
+        let one = hex_dump(b"Hi\n");
+        assert_eq!(one, format!("00000000  48 69 0A {}  Hi.\n", " ".repeat(3 * 13 + 1 - 1)));
+        let data: Vec<u8> = (0u8..17).collect();
+        let dump = hex_dump(&data);
+        let lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("00000000  00 01 02 03 04 05 06 07  08 09"));
+        assert!(lines[1].starts_with("00000010  10 "));
+        assert_eq!(lines[0].len(), lines[1].len() + 15, "short last row is padded up to the text column");
+    }
+}

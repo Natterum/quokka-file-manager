@@ -71,3 +71,67 @@ impl Drop for FolderSizes {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeFs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn drain(fsz: &mut FolderSizes) -> Vec<(PathBuf, Size)> {
+        let mut all = Vec::new();
+        for _ in 0..500 {
+            all.extend(fsz.poll());
+            if fsz.pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        all
+    }
+
+    #[test]
+    fn scans_each_folder_once() {
+        let fs = FakeFs::new();
+        fs.file("/a/x", 10);
+        fs.file("/a/sub/y", 5);
+        fs.file("/b/z", 7);
+        let mut fsz = FolderSizes::default();
+        fsz.start(vec!["/a".into(), "/b".into()], &fs.services());
+        assert_eq!(fsz.pending.len(), 2);
+        let updates = drain(&mut fsz);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(fsz.sizes[Path::new("/a")].bytes, 15);
+        assert_eq!(fsz.sizes[Path::new("/b")].bytes, 7);
+        assert!(fsz.pending.is_empty());
+    }
+
+    #[test]
+    fn rescan_replaces_old_size_and_clear_forgets() {
+        let fs = FakeFs::new();
+        fs.file("/a/x", 10);
+        let mut fsz = FolderSizes::default();
+        fsz.start(vec!["/a".into()], &fs.services());
+        drain(&mut fsz);
+        fs.file("/a/y", 1);
+        fsz.start(vec!["/a".into()], &fs.services());
+        assert!(!fsz.sizes.contains_key(Path::new("/a")), "stale size is dropped while rescanning");
+        drain(&mut fsz);
+        assert_eq!(fsz.sizes[Path::new("/a")].bytes, 11);
+        fsz.clear();
+        assert!(fsz.sizes.is_empty() && fsz.pending.is_empty());
+    }
+
+    #[test]
+    fn empty_start_and_stop_leave_nothing_pending() {
+        let fs = FakeFs::new();
+        let mut fsz = FolderSizes::default();
+        fsz.start(Vec::new(), &fs.services());
+        assert!(fsz.pending.is_empty() && fsz.poll().is_empty());
+        fsz.start(vec!["/a".into()], &fs.services());
+        fsz.stop();
+        assert!(fsz.pending.is_empty());
+        assert!(fsz.poll().is_empty(), "results of a stopped scan are ignored");
+    }
+}

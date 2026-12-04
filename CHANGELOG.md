@@ -2,7 +2,22 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-03
+
+### Added
+
+- Find files (Alt+F7): the result list has Name, Folder, Type, Size and Modified columns. Clicking a column header sorts by it — ascending, then descending, then back to the order the files were found in; the selected result stays selected.
+- SVG and SVGZ files are previewed as pictures (F3 and quick view), including the text in them. Small drawings such as icons are drawn large enough to stay sharp; the source still opens with F4.
+- "Create ZIP archive" (Alt+F5) has a "To this panel / To the other panel" switch, and "Convert images" offers "To this panel" and "To the other panel" next to "Next to the originals". The last choice is remembered.
+
+### Changed
+
+- Dragging files copies them by default, also within one drive; hold Shift to move. Dragging files out to Explorer or another app copies them unless Shift was held when the drag started.
+- A file drag passes to Windows as soon as the cursor is over another program's window — also one lying on top of Quokka, or the taskbar — so there is no need to leave the Quokka window first.
+
+### Fixed
+
+- "Go to file" from Find files could scroll the list away from the file with an animation, leaving it out of sight.
 
 ## [0.4.1] — 2026-11-26
 

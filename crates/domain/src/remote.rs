@@ -265,3 +265,55 @@ mod tests {
         assert!(!starts_with(Path::new("sftp://eve@h/home/bob/x"), &p));
     }
 }
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn schemes_are_case_insensitive_and_known() {
+        assert_eq!(Protocol::from_scheme("SFTP"), Some(Protocol::Sftp));
+        assert_eq!(Protocol::from_scheme("Ftps"), Some(Protocol::Ftps));
+        assert_eq!(Protocol::from_scheme("mtp"), Some(Protocol::Mtp));
+        assert_eq!(Protocol::from_scheme("http"), None);
+        assert!(!is_remote(Path::new("http://example.com/x")));
+    }
+
+    #[test]
+    fn rejects_malformed_authorities() {
+        let sftp = Protocol::Sftp;
+        assert!(Site::parse(sftp, "@host").is_none(), "empty user");
+        assert!(Site::parse(sftp, "u@").is_none(), "empty host");
+        assert!(Site::parse(sftp, "u@[::1").is_none(), "unclosed bracket");
+        assert!(Site::parse(sftp, "u@[::1]x").is_none(), "junk after bracket");
+        assert!(Site::parse(sftp, "u@h:99999").is_none(), "port out of range");
+        assert!(Site::parse(Protocol::Mtp, "  ").is_none(), "empty device name");
+        assert!(Site::parse_url("sftp:/u@h").is_none());
+        assert!(split(Path::new("sftp://nouser/x")).is_none());
+    }
+
+    #[test]
+    fn paths_are_canonical() {
+        let site = Site::parse(Protocol::Sftp, "u@h:2222").unwrap();
+        assert_eq!(site.path("/a/b"), PathBuf::from("sftp://u@h:2222/a/b"));
+        assert_eq!(site.path("a"), PathBuf::from("sftp://u@h:2222/a"));
+        assert_eq!(normalize(Path::new(r"sftp://u@h:2222\a\.\b\")), Some(PathBuf::from("sftp://u@h:2222/a/b")));
+        assert_eq!(normalize(Path::new("sftp://u@h/../..")), Some(PathBuf::from("sftp://u@h/")), "cannot climb above the root");
+        assert_eq!(normalize(Path::new("C:/x")), None);
+    }
+
+    #[test]
+    fn join_and_names() {
+        let root = Path::new("ftp://u@h");
+        let a = join(root, "a").unwrap();
+        let b = join(&a, "файл.txt").unwrap();
+        assert_eq!(b, PathBuf::from("ftp://u@h/a/файл.txt"));
+        assert_eq!(file_name(&b).unwrap(), "файл.txt");
+        assert_eq!(file_name(root).unwrap(), "");
+        assert_eq!(parent(&b), Some(a.clone()));
+        assert!(starts_with(&b, root), "everything is under the root");
+        assert!(starts_with(&a, &a), "a folder starts with itself");
+        assert!(!starts_with(&b, Path::new("sftp://u@h/a")), "other protocol");
+        assert!(!starts_with(Path::new("/a"), &a));
+    }
+}

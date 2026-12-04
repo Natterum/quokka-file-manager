@@ -124,6 +124,14 @@ pub fn paint(cache: Option<&mut FileIcons>, painter: &Painter, rect: Rect, path:
 mod tests {
     use super::*;
 
+    /// The app asks the shell for icons from one thread; parallel tests doing it from
+    /// two at once sometimes get no icon back, so they take turns.
+    static SHELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn shell_turn() -> std::sync::MutexGuard<'static, ()> {
+        SHELL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn wait(cache: &mut FileIcons, ctx: &egui::Context) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !cache.pending.is_empty() && std::time::Instant::now() < deadline {
@@ -135,6 +143,7 @@ mod tests {
 
     #[test]
     fn loads_file_icons_in_background_and_caches_failures() {
+        let _turn = shell_turn();
         let ctx = egui::Context::default();
         let mut cache = FileIcons::new(&ctx);
         let exe = std::env::current_exe().unwrap();
@@ -153,12 +162,14 @@ mod tests {
 
     #[test]
     fn files_of_one_type_share_an_icon() {
+        let _turn = shell_turn();
         let ctx = egui::Context::default();
         let mut cache = FileIcons::new(&ctx);
         for i in 0..500 {
             cache.texture(&ctx, &PathBuf::from(format!(r"C:\nowhere\{i}.txt")), "txt");
         }
-        assert_eq!(cache.pending.len(), 1, "one request per type");
+        // the worker may already have answered: the one request is pending or done
+        assert_eq!(cache.pending.len() + cache.entries.len(), 1, "one request per type");
         wait(&mut cache, &ctx);
         assert!(cache.texture(&ctx, Path::new(r"C:\elsewhere\x.txt"), "txt").is_some(), "type icons need no real file");
         assert_eq!(cache.entries.len(), 1);
