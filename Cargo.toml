@@ -33,6 +33,11 @@ resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 winresource = "0.1"
 
+# Debug builds keep our own code unoptimised for fast rebuilds, but optimise the
+# dependencies: image decoding (png, jpeg, webp) and resvg are ~20x slower at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"
