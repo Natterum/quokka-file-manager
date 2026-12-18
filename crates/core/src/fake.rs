@@ -27,7 +27,7 @@ impl FakeFs {
     }
 
     pub fn services(self: &Arc<Self>) -> Services {
-        Services { fs: self.clone(), watcher: Some(self.clone()), waker: Waker::noop() }
+        Services { fs: self.clone(), watcher: Some(self.clone()), waker: Waker::noop(), sizes: Default::default() }
     }
 
     pub fn file(&self, path: &str, size: u64) {

@@ -892,7 +892,7 @@ mod column_tests {
     fn overflowing_columns_stay_within_table_viewport() {
         let ctx = egui::Context::default();
         theme::apply(&ctx, &theme::Appearance::default());
-        let services = Services { fs: Arc::new(quokka_infra::stdfs::StdFs), watcher: None, waker: Waker::noop() };
+        let services = Services { fs: Arc::new(quokka_infra::stdfs::StdFs), watcher: None, waker: Waker::noop(), sizes: Default::default() };
         let mut panel = Panel::new(std::env::current_dir().unwrap(), false, services);
         panel.wait_loaded();
         let mut widths = config::DEFAULT_COL_WIDTHS;

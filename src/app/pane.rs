@@ -393,6 +393,32 @@ pub(super) fn footer(ui: &mut Ui, panel: &Panel, rect: Rect) {
     }
 }
 
+/// Narrowest a pane may be made by dragging the divider.
+const MIN_PANE_W: f32 = 320.0;
+/// Seconds the pointer must rest on the divider before it shows the resize cursor
+/// and can be dragged, so crossing it on the way to the other pane changes nothing.
+const SPLITTER_DELAY: f64 = 0.1;
+
+/// Colour between `a` and `b` (`t` = 0 … 1), alpha included.
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+/// x of the divider for a stored split, keeping both panes at least [`MIN_PANE_W`] wide
+/// (or equal halves when the window is too narrow for that).
+fn split_x(r: Rect, split: f32) -> f32 {
+    let x = r.left() + r.width() * config::clamp_split(split);
+    let (lo, hi) = (r.left() + MIN_PANE_W, r.right() - MIN_PANE_W);
+    if lo >= hi { r.center().x.round() } else { x.clamp(lo, hi).round() }
+}
+
+/// The split a divider dragged to `x` stands for.
+fn split_from_x(r: Rect, x: f32) -> f32 {
+    let x = if r.width() > 2.0 * MIN_PANE_W { x.clamp(r.left() + MIN_PANE_W, r.right() - MIN_PANE_W) } else { r.center().x };
+    config::clamp_split((x - r.left()) / r.width().max(1.0))
+}
+
 impl QuokkaApp {
     pub(super) fn central(&mut self, ui: &mut egui::Ui) {
         let idle = self.idle();
@@ -407,8 +433,7 @@ impl QuokkaApp {
             }
             let qv_side = self.quick_view.as_ref().map(|q| q.side);
             if self.settings.dual || qv_side.is_some() {
-                let mid = r.center().x.round();
-                ui.painter().line_segment([pos2(mid, r.top()), pos2(mid, r.bottom())], Stroke::new(1.0, BORDER()));
+                let mid = split_x(r, self.settings.pane_split);
                 let rects = [
                     Rect::from_min_max(r.min, pos2(mid - 0.5, r.max.y)),
                     Rect::from_min_max(pos2(mid + 0.5, r.min.y), r.max),
@@ -428,6 +453,48 @@ impl QuokkaApp {
                     #[allow(deprecated)]
                     let out = ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(pr), |ui| pane_ui(ui, &mut self.sides[i], active, i, &mut self.settings.col_widths[i], &mut self.settings.columns[i], self.settings.associated_icons.then_some(&mut self.file_icons))).inner;
                     outs.push((i, out));
+                }
+                // the divider: drag to resize the panes, double-click to make them equal;
+                // registered after the panes so it wins over their edges
+                let grip = Rect::from_min_max(pos2(mid - 4.0, r.top()), pos2(mid + 4.0, r.bottom()));
+                let id = Id::unique("pane-splitter");
+                let resp = ui.interact(grip, id, Sense::click_and_drag());
+                // The divider wakes up after the pointer rests on it for SPLITTER_DELAY,
+                // so crossing it on the way to the other pane does not flash the resize
+                // cursor. A drag started before that is ignored.
+                let now = ui.input(|i| i.time);
+                let (hover_since, drag_armed) = ui.ctx().data(|d| d.get_temp::<(Option<f64>, bool)>(id)).unwrap_or_default();
+                let hover_since = if resp.hovered() || resp.dragged() { Some(hover_since.unwrap_or(now)) } else { None };
+                let armed = hover_since.is_some_and(|t| now - t >= SPLITTER_DELAY);
+                let was_dragging = drag_armed;
+                let drag_armed = if resp.drag_started() { armed } else { drag_armed && resp.dragged() };
+                if let Some(t) = hover_since.filter(|_| !armed) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((t + SPLITTER_DELAY - now).max(0.0)));
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(id, (hover_since, drag_armed)));
+                let hot = armed && (resp.hovered() || drag_armed);
+                if hot {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                // hover: the line fades in to a stronger shade; held down: the theme's accent
+                let pressed = armed && (drag_armed || resp.is_pointer_button_down_on());
+                let fade = ui.ctx().animate_bool_with_time(id.with("hover"), hot, 0.12);
+                let line = if pressed {
+                    BLUE()
+                } else {
+                    let strong = TEXT().gamma_multiply(0.4);
+                    lerp_color(BORDER(), strong, fade)
+                };
+                ui.painter().line_segment([pos2(mid, r.top()), pos2(mid, r.bottom())], Stroke::new(if pressed { 2.0 } else { 1.0 }, line));
+                if resp.double_clicked() {
+                    self.settings.pane_split = 0.5;
+                    self.save_settings();
+                } else if drag_armed {
+                    if let Some(x) = resp.interact_pointer_pos().map(|p| p.x) {
+                        self.settings.pane_split = split_from_x(r, x);
+                    }
+                } else if was_dragging && !drag_armed {
+                    self.save_settings();
                 }
             } else {
                 let i = self.active;

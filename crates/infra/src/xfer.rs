@@ -3,6 +3,7 @@
 //! [`crate::fsops`], which hands over here as soon as a remote path is involved.
 
 use crate::net::{self, Node};
+use crate::safe_fs;
 use quokka_core::job::Reporter;
 use quokka_domain::remote;
 use quokka_domain::{tr, trf};
@@ -89,10 +90,23 @@ impl Loc {
         }
     }
 
-    fn child(&self, name: &str) -> Loc {
+    /// A child by a name from a listing. A local child must be one plain file name:
+    /// a server may send `..\x` or `C:\x`, which `Path::join` would treat as a path.
+    /// A remote child must not contain a separator or be `..`: a name sent by one
+    /// server must not lead outside the target folder on another (or the same) server.
+    fn child(&self, name: &str) -> io::Result<Loc> {
         match self {
-            Loc::Local(p) => Loc::Local(p.join(name)),
-            Loc::Remote(r) => Loc::Remote(r.child(name)),
+            Loc::Local(p) => Ok(Loc::Local(safe_fs::child(p, name)?)),
+            Loc::Remote(_) if !safe_fs::is_remote_name(name) => Err(safe_fs::bad_name(name)),
+            Loc::Remote(r) => Ok(Loc::Remote(r.child(name))),
+        }
+    }
+
+    /// Refuse to write to a local link or junction: the write would land wherever it points.
+    fn ensure_writable(&self) -> io::Result<()> {
+        match self {
+            Loc::Local(p) => safe_fs::ensure_not_link(p),
+            Loc::Remote(_) => Ok(()),
         }
     }
 
@@ -139,7 +153,7 @@ fn tree_size(l: &Loc, rep: &Reporter) -> io::Result<(u64, u64)> {
         Some(Kind::Dir) => {
             let mut acc = (0, 1);
             for n in l.names()? {
-                let (b, c) = tree_size(&l.child(&n), rep)?;
+                let (b, c) = tree_size(&l.child(&n)?, rep)?;
                 acc = (acc.0 + b, acc.1 + c);
             }
             Ok(acc)
@@ -195,11 +209,12 @@ fn copy_rec(src: &Loc, dst: &Loc, overwrite: bool, rep: &mut Reporter) -> io::Re
     rep.check()?;
     match src.kind()?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))? {
         Kind::Dir => {
+            dst.ensure_writable()?;
             if !dst.is_dir() {
                 dst.mkdir_all()?;
             }
             for n in src.names()? {
-                copy_rec(&src.child(&n), &dst.child(&n), overwrite, rep)?;
+                copy_rec(&src.child(&n)?, &dst.child(&n)?, overwrite, rep)?;
             }
             Ok(())
         }
@@ -219,6 +234,7 @@ fn copy_rec(src: &Loc, dst: &Loc, overwrite: bool, rep: &mut Reporter) -> io::Re
                 return Ok(());
             }
             rep.tick(false);
+            dst.ensure_writable()?;
             copy_file(src, dst, rep)
         }
     }
@@ -229,7 +245,7 @@ fn remove_rec(l: &Loc, rep: &mut Reporter) -> io::Result<()> {
     match l.kind()? {
         Some(Kind::Dir) => {
             for n in l.names()? {
-                remove_rec(&l.child(&n), rep)?;
+                remove_rec(&l.child(&n)?, rep)?;
             }
             l.remove_dir()?;
         }
@@ -252,7 +268,19 @@ fn pairs(sources: &[PathBuf], dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>, St
         d.mkdir_all().map_err(|e| err_msg(e, dest))?;
     }
     let into = d.is_dir();
-    Ok(sources.iter().map(|s| (s.clone(), if into { join(dest, &name_of(s)) } else { dest.to_path_buf() })).collect())
+    sources
+        .iter()
+        .map(|s| {
+            let t = if !into {
+                dest.to_path_buf()
+            } else if remote::is_remote(dest) {
+                join(dest, &name_of(s))
+            } else {
+                safe_fs::child(dest, &name_of(s)).map_err(|e| err_msg(e, s))?
+            };
+            Ok((s.clone(), t))
+        })
+        .collect()
 }
 
 fn inside(child: &Path, parent: &Path) -> bool {
@@ -450,6 +478,96 @@ mod tests {
     fn ftp_upload_download_move_delete() {
         let (root, site) = crate::ftp_test_server::served("xfer");
         round_trip(root, site);
+    }
+
+    #[test]
+    fn local_child_must_be_one_file_name() {
+        let d = Loc::Local(PathBuf::from("dest"));
+        for bad in ["..\\..\\evil.txt", "../evil.txt", "C:\\evil.txt", "C:evil.txt", "a:stream", "\\\\host\\share\\x", "NUL", ".."] {
+            assert!(d.child(bad).is_err(), "{bad:?}");
+        }
+        assert!(matches!(d.child("ok.txt"), Ok(Loc::Local(p)) if p == Path::new("dest").join("ok.txt")));
+        // server-side children keep the server's own rules
+        let (_root, site) = served("xfer-child");
+        let r = loc(&site.path("/home")).unwrap();
+        assert!(r.child("a:b").is_ok());
+        assert!(r.child("Привет.txt").is_ok());
+    }
+
+    /// A local file whose name Windows' normal API rejects (`file.`, `aux.txt`, made
+    /// through a `\\?\` path) stops an upload with an error that names it, instead of
+    /// being read through a different path or skipped without a word.
+    #[cfg(windows)]
+    #[test]
+    fn upload_reports_names_windows_rejects() {
+        for odd in ["file.", "aux.txt"] {
+            let (root, site) = served("xfer-odd-name");
+            let local = root.with_extension("local");
+            let _ = fs::remove_dir_all(&local);
+            fs::create_dir_all(local.join("src")).unwrap();
+            fs::write(local.join("src/ok.txt"), b"ok").unwrap();
+            let verbatim = format!(r"\\?\{}\{odd}", local.join("src").display().to_string().replace('/', "\\"));
+            fs::write(&verbatim, b"odd").unwrap();
+
+            let (s, d) = (vec![local.join("src")], site.path("/home"));
+            let r = run(move |rep| copy(&s, &d, false, rep));
+            let msg = r.expect_err("upload must fail");
+            assert!(msg.contains(odd), "{odd:?}: {msg}");
+
+            fs::remove_file(&verbatim).unwrap();
+            let _ = fs::remove_dir_all(&local);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A name sent by a server is joined to a path on another (or the same) server when
+    /// copying, moving or deleting: it must stay one entry of the target folder.
+    #[test]
+    fn remote_child_must_be_one_entry() {
+        let (_root, site) = served("xfer-remote-child");
+        let r = loc(&site.path("/home")).unwrap();
+        for bad in ["", ".", "..", "../x", "../../etc/passwd", "a/b", "/abs", "..\\x", "a\\b", "a\0b"] {
+            assert!(r.child(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["a:b", ".hidden", "a..b", "x y", "trail.", "NUL"] {
+            assert!(r.child(ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn sftp_download_does_not_write_through_junction() {
+        let (root, site) = served("xfer-link");
+        download_refuses_link(root, site);
+    }
+
+    #[test]
+    fn ftp_download_does_not_write_through_junction() {
+        let (root, site) = crate::ftp_test_server::served("xfer-link");
+        download_refuses_link(root, site);
+    }
+
+    /// A folder inside the download destination that is already a junction pointing
+    /// elsewhere must not receive the downloaded files.
+    fn download_refuses_link(root: PathBuf, site: quokka_domain::remote::Site) {
+        fs::create_dir_all(root.join("home/pkg/sub")).unwrap();
+        fs::write(root.join("home/pkg/sub/payload.txt"), b"x").unwrap();
+        let local = root.with_extension("local");
+        let _ = fs::remove_dir_all(&local);
+        let outside = root.with_extension("outside");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(local.join("pkg")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        crate::safe_fs::tests::make_dir_link(&outside, &local.join("pkg/sub"));
+
+        let (s, d) = (vec![site.path("/home/pkg")], local.clone());
+        let r = run(move |rep| copy(&s, &d, true, rep));
+        assert!(r.is_err(), "{r:?}");
+        assert!(!outside.join("payload.txt").exists());
+
+        let _ = fs::remove_dir_all(local.join("pkg/sub"));
+        let _ = fs::remove_dir_all(&local);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The server's `/home` is `root/home` for both test servers.

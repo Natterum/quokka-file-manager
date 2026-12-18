@@ -4089,6 +4089,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4120,14 +4131,14 @@ dependencies = [
 
 [[package]]
 name = "quokka-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quokka-domain",
 ]
 
 [[package]]
 name = "quokka-domain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "regex",
@@ -4135,23 +4146,26 @@ dependencies = [
 
 [[package]]
 name = "quokka-file-manager"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "eframe",
  "image",
+ "pulldown-cmark",
  "quokka-core",
  "quokka-domain",
  "quokka-infra",
  "raw-window-handle",
  "resvg",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "quokka-infra"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -5678,6 +5692,12 @@ dependencies = [
  "tracing-attributes",
  "unftp-core",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

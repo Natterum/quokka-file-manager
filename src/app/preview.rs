@@ -1,10 +1,14 @@
-//! Background text and photo viewer, also for files inside ZIP folders.
+//! Background text, photo and PDF viewer, also for files inside ZIP folders, and
+//! the audio / video player (see [`super::media`]).
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::time::Duration;
+use super::markdown::{is_markdown_extension, TextView};
+use super::pdf::{self, is_pdf_extension};
+use super::media::{is_media_extension, MediaView};
 
 pub(super) enum Content {
     Text(String),
@@ -12,19 +16,50 @@ pub(super) enum Content {
         pixels: egui::ColorImage,
         dimensions: (u32, u32),
     },
+    /// The first page of a PDF; `data` is the whole file, to draw the other pages.
+    Pdf {
+        pixels: egui::ColorImage,
+        dimensions: (u32, u32),
+        pages: u32,
+        data: Arc<Vec<u8>>,
+    },
+    /// Audio or video, played from `file`; `temp` — a temporary copy (of a file
+    /// in a ZIP folder or on a remote drive) deleted when playback ends.
+    Media { file: PathBuf, temp: bool },
+}
+
+type PageResult = Result<(egui::ColorImage, (u32, u32)), String>;
+
+/// Paging through a PDF in the viewer.
+struct Pages {
+    data: Arc<Vec<u8>>,
+    count: u32,
+    /// The page asked for (from 0); shown once drawn.
+    wanted: u32,
+    /// The page on screen.
+    shown: u32,
+    /// The page being drawn in the background.
+    drawing: Option<(u32, Receiver<PageResult>)>,
+    error: Option<String>,
 }
 
 pub(super) struct Preview {
     path: PathBuf,
     rx: Receiver<Result<(Content, String), String>>,
     cancel: Arc<AtomicBool>,
-    text: Option<String>,
     texture: Option<egui::TextureHandle>,
     info: String,
     loading: bool,
     error: Option<String>,
-    fit: bool,
-    zoom: f32,
+    /// Original size of the photo (the texture may be reduced, or larger for SVG).
+    dimensions: (u32, u32),
+    zoom: super::zoomview::ZoomView,
+    /// Text files: the text with Markdown / source switch and search.
+    view: Option<TextView>,
+    pages: Option<Pages>,
+    player: Option<MediaView>,
+    /// `info` as loaded, before the length and video size are added.
+    base_info: String,
 }
 
 impl Drop for Preview {
@@ -45,6 +80,8 @@ impl Preview {
                 let result = load(&file, &flag, 4096).map_err(|e| e.to_string());
                 if !flag.load(Ordering::Relaxed) {
                     let _ = tx.send(result);
+                } else if let Ok((Content::Media { file, temp: true }, _)) = result {
+                    let _ = std::fs::remove_file(file);
                 }
             });
         let error = spawned.err().map(|e| e.to_string());
@@ -53,13 +90,16 @@ impl Preview {
             path,
             rx,
             cancel,
-            text: None,
             texture: None,
             info: String::new(),
             loading,
             error,
-            fit: true,
-            zoom: 1.0,
+            dimensions: (0, 0),
+            zoom: Default::default(),
+            view: None,
+            pages: None,
+            player: None,
+            base_info: String::new(),
         }
     }
 
@@ -69,15 +109,28 @@ impl Preview {
                 Ok(Ok((content, info))) => {
                     self.info = info;
                     match content {
-                        Content::Text(text) => self.text = Some(text),
+                        Content::Text(text) => {
+                            let ext = self.path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                            self.view = Some(TextView::new(&text, is_markdown_extension(&ext), Id::unique("viewer-search"), true));
+                        }
                         Content::Photo { pixels, dimensions } => {
                             self.info =
                                 format!("{} × {} · {}", dimensions.0, dimensions.1, self.info);
+                            self.dimensions = dimensions;
                             self.texture = Some(ctx.load_texture(
                                 "photo-preview",
                                 pixels,
                                 egui::TextureOptions::LINEAR,
                             ));
+                        }
+                        Content::Pdf { pixels, dimensions, pages, data } => {
+                            self.dimensions = dimensions;
+                            self.texture = Some(ctx.load_texture("photo-preview", pixels, egui::TextureOptions::LINEAR));
+                            self.pages = Some(Pages { data, count: pages, wanted: 0, shown: 0, drawing: None, error: None });
+                        }
+                        Content::Media { file, temp } => {
+                            self.base_info = self.info.clone();
+                            self.player = Some(MediaView::new(file, temp, ctx));
                         }
                     }
                     self.loading = false;
@@ -93,9 +146,13 @@ impl Preview {
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(40)),
             }
         }
-        let mut close = esc || ctx.input(|i| i.key_pressed(Key::F3) || i.key_pressed(Key::F10));
+        self.receive_page(ctx);
+        // Esc first clears the search, then closes the viewer
+        let clear_search = esc && self.view.as_ref().is_some_and(|v| v.esc_clears_search(ctx));
+        let keys_close = !super::media::fullscreen() && ctx.input(|i| i.key_pressed(Key::F3) || i.key_pressed(Key::F10));
+        let mut close = (esc && !clear_search) || keys_close;
         let screen = ctx.content_rect();
-        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let width = (screen.width() * 0.85).min(1200.0);
         dialog(ctx, "viewer", width, |ui| {
             dialog_header(ui, Glyph::Eye, BLUE(), &name, Some(&self.info));
@@ -107,64 +164,13 @@ impl Preview {
                 ui.add_space(80.0);
             } else if let Some(error) = &self.error {
                 ui.colored_label(RED, error);
-            } else if let Some(texture) = &self.texture {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.fit, true, tr!("Вписать", "Fit"));
-                    if ui
-                        .selectable_label(!self.fit && self.zoom == 1.0, "100%")
-                        .clicked()
-                    {
-                        self.fit = false;
-                        self.zoom = 1.0;
-                    }
-                    if ui.button("−").clicked() {
-                        self.fit = false;
-                        self.zoom = (self.zoom / 1.25).max(0.1);
-                    }
-                    if ui.button("+").clicked() {
-                        self.fit = false;
-                        self.zoom = (self.zoom * 1.25).min(4.0);
-                    }
-                });
-                let available = vec2(
-                    ui.available_width().max(1.0),
-                    (screen.height() * 0.58).max(80.0),
-                );
-                let native = texture.size_vec2();
-                let size = if self.fit {
-                    native
-                        * (available.x / native.x)
-                            .min(available.y / native.y)
-                            .min(1.0)
-                } else {
-                    native * self.zoom
-                };
-                egui::Frame::NONE
-                    .fill(INPUT_BG())
-                    .corner_radius(rad(8.0))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::both()
-                            .id_salt("photo-scroll")
-                            .max_height(available.y)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add(egui::Image::new((texture.id(), size)));
-                            });
-                    });
-            } else if let Some(text) = &self.text {
-                egui::ScrollArea::both()
-                    .id_salt("text-preview")
-                    .max_height(screen.height() * 0.62)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut value = text.as_str();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut value)
-                                .font(mono(13.0))
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE),
-                        );
-                    });
+            } else if self.player.is_some() {
+                self.media(ui, (screen.height() * 0.62).max(160.0));
+            } else if let Some(texture) = self.texture.clone() {
+                self.photo(ui, &texture, (screen.height() * 0.62).max(120.0));
+            } else if let Some(view) = &mut self.view {
+                let find = ui.input(|i| i.modifiers.command && i.key_pressed(Key::F));
+                view.ui(ui, (screen.height() * 0.62).max(160.0) + 36.0, find, false);
             }
             ui.add_space(12.0);
             buttons_row(ui, |ui| {
@@ -172,13 +178,146 @@ impl Preview {
                     close = true;
                 }
                 ui.label(
-                    RichText::new(tr!("F3 / Esc — закрыть", "F3 / Esc — close"))
+                    RichText::new(if self.player.is_some() {
+                        tr!(
+                            "F3 / Esc — закрыть · Пробел — пауза · ← / → — 5 с · ↑ / ↓ — громкость · F — во весь экран",
+                            "F3 / Esc — close · Space — pause · ← / → — 5 s · ↑ / ↓ — volume · F — full screen"
+                        )
+                    } else if self.view.is_some() {
+                        tr!("F3 / Esc — закрыть · Ctrl+F — поиск", "F3 / Esc — close · Ctrl+F — search")
+                    } else if self.pages.as_ref().is_some_and(|p| p.count > 1) {
+                        tr!("F3 / Esc — закрыть · PgUp / PgDn, Home / End — страницы", "F3 / Esc — close · PgUp / PgDn, Home / End — pages")
+                    } else {
+                        tr!("F3 / Esc — закрыть", "F3 / Esc — close")
+                    })
                         .color(MUTED())
                         .size(12.5),
                 );
             });
         });
         !close
+    }
+}
+
+impl Preview {
+    /// The player: video picture or music card, and the playback controls.
+    fn media(&mut self, ui: &mut Ui, height: f32) {
+        let Some(view) = &mut self.player else { return };
+        view.ui(ui, height, true);
+        self.info = view.describe(&self.base_info);
+    }
+
+    /// The photo with its zoom toolbar (see [`super::zoomview`]).
+    fn photo(&mut self, ui: &mut Ui, texture: &egui::TextureHandle, height: f32) {
+        ui.horizontal(|ui| {
+            self.page_bar(ui);
+            self.zoom.toolbar(ui);
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(tr!(
+                    "Колесо или щипок — масштаб, перетаскивание — сдвиг, двойной щелчок — вписать / 100 %",
+                    "Wheel or pinch — zoom, drag — pan, double-click — fit / 100 %"
+                ))
+                .color(MUTED())
+                .size(12.0),
+            );
+        });
+        ui.add_space(6.0);
+        let (view, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), height), Sense::hover());
+        self.zoom.show(ui, view, texture, self.dimensions, Color32::WHITE, true);
+    }
+}
+
+impl Preview {
+    /// Page buttons and counter for a PDF of more than one page; keys PgUp / PgDn / Home / End.
+    fn page_bar(&mut self, ui: &mut Ui) {
+        let Some(pages) = &mut self.pages else { return };
+        if pages.count > 1 {
+            let last = pages.count - 1;
+            let mut wanted = pages.wanted;
+            ui.input(|i| {
+                if i.key_pressed(Key::PageDown) {
+                    wanted = (wanted + 1).min(last);
+                }
+                if i.key_pressed(Key::PageUp) {
+                    wanted = wanted.saturating_sub(1);
+                }
+                if i.key_pressed(Key::Home) {
+                    wanted = 0;
+                }
+                if i.key_pressed(Key::End) {
+                    wanted = last;
+                }
+            });
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.add_enabled(wanted > 0, egui::Button::new("◀")).on_hover_text(tr!("Предыдущая страница (PgUp)", "Previous page (PgUp)")).clicked() {
+                wanted -= 1;
+            }
+            ui.label(format!("{} {} / {}", tr!("Стр.", "Page"), wanted + 1, pages.count));
+            if ui.add_enabled(wanted < last, egui::Button::new("▶")).on_hover_text(tr!("Следующая страница (PgDn)", "Next page (PgDn)")).clicked() {
+                wanted += 1;
+            }
+            if pages.wanted != wanted {
+                pages.wanted = wanted;
+                pages.error = None;
+                if pages.drawing.is_none() {
+                    pages.draw(ui.ctx());
+                }
+            }
+            if pages.drawing.is_some() {
+                ui.spinner();
+            }
+            if let Some(error) = &pages.error {
+                ui.colored_label(RED, error);
+            }
+            ui.add_space(12.0);
+        }
+    }
+
+    /// A page drawn in the background: show it, then draw the next one asked for meanwhile.
+    fn receive_page(&mut self, ctx: &egui::Context) {
+        let Some(pages) = &mut self.pages else { return };
+        let Some((page, rx)) = &pages.drawing else { return };
+        let page = *page;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return ctx.request_repaint_after(Duration::from_millis(40)),
+            Err(TryRecvError::Disconnected) => Err(tr!("Просмотр прерван", "Preview was interrupted").into()),
+        };
+        pages.drawing = None;
+        match result {
+            Ok((pixels, dimensions)) => {
+                pages.shown = page;
+                self.dimensions = dimensions;
+                match &mut self.texture {
+                    Some(texture) => texture.set(pixels, egui::TextureOptions::LINEAR),
+                    None => self.texture = Some(ctx.load_texture("photo-preview", pixels, egui::TextureOptions::LINEAR)),
+                }
+            }
+            Err(e) if page == pages.wanted => pages.error = Some(e),
+            Err(_) => {}
+        }
+        if pages.wanted != pages.shown {
+            pages.draw(ctx);
+        }
+    }
+}
+
+impl Pages {
+    /// Start drawing the page asked for.
+    fn draw(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let (data, page, ctx2) = (self.data.clone(), self.wanted, ctx.clone());
+        let spawned = std::thread::Builder::new().name("quokka-pdf-page".into()).spawn(move || {
+            let never = AtomicBool::new(false);
+            let result = pdf::render(&data, page, 4096, &never).map(|p| (p.pixels, p.dimensions)).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            ctx2.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.drawing = Some((page, rx)),
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
 }
 
@@ -193,6 +332,34 @@ pub(super) fn load(
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
+    if is_media_extension(&ext) {
+        return media_source(path, &ext, cancel);
+    }
+    if is_pdf_extension(&ext) {
+        let (data, total) = if quokka_domain::remote::is_remote(path) {
+            quokka_infra::xfer::read_limited(path, PDF_LIMIT)?
+        } else {
+            quokka_infra::archive::read(path, PDF_LIMIT, false, cancel)?
+        };
+        if total > PDF_LIMIT as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                tr!("PDF больше 256 МБ — откройте его в программе для PDF", "The PDF is over 256 MB — open it in a PDF app"),
+            )
+            .into());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let page = pdf::render(&data, 0, max_side, cancel)?;
+        let info = format!(
+            "{} · PDF · {}",
+            format_size(total),
+            if page.pages == 1 { tr!("1 страница", "1 page").to_owned() } else { format!("{} {}", page.pages, tr!("стр.", "pages")) }
+        );
+        let content = Content::Pdf { pixels: page.pixels, dimensions: page.dimensions, pages: page.pages, data: Arc::new(data) };
+        return Ok((content, info));
+    }
     let photo = is_photo_extension(&ext);
     if !photo && !is_text_extension(&ext) {
         return Err(unsupported_text_preview().into());
@@ -268,6 +435,44 @@ pub(super) fn load(
         Ok((Content::Text(text.to_owned()), info))
     }
 }
+
+/// Audio and video inside ZIP folders and on remote drives are copied to a
+/// temporary file first, up to this size.
+const MEDIA_COPY_LIMIT: usize = 512 * 1024 * 1024;
+
+/// A file the media engine can open: the file itself on a local disk, otherwise a
+/// temporary copy.
+fn media_source(path: &std::path::Path, ext: &str, cancel: &AtomicBool) -> Result<(Content, String), Box<dyn std::error::Error>> {
+    let kind = ext.to_ascii_uppercase();
+    let remote = quokka_domain::remote::is_remote(path);
+    if !remote && !quokka_infra::archive::is_member(path) {
+        let size = std::fs::metadata(path)?.len();
+        return Ok((Content::Media { file: path.to_path_buf(), temp: false }, format!("{} · {kind}", format_size(size))));
+    }
+    let (data, total) = if remote {
+        quokka_infra::xfer::read_limited(path, MEDIA_COPY_LIMIT + 1)?
+    } else {
+        quokka_infra::archive::read(path, MEDIA_COPY_LIMIT + 1, false, cancel)?
+    };
+    if total > MEDIA_COPY_LIMIT as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            tr!("Файл больше 512 МБ — скопируйте его на диск, чтобы воспроизвести", "The file is over 512 MB — copy it to a disk to play it"),
+        )
+        .into());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!("quokka-media-{}-{n}.{ext}", std::process::id()));
+    std::fs::write(&file, &data)?;
+    Ok((Content::Media { file, temp: true }, format!("{} · {kind}", format_size(total))))
+}
+
+/// PDFs are read whole into memory, up to this size.
+const PDF_LIMIT: usize = 256 * 1024 * 1024;
 
 fn unsupported_text_preview() -> std::io::Error {
     std::io::Error::new(
@@ -496,6 +701,31 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn pdf_shows_its_first_page_from_disk_and_zip() {
+        let root = std::env::temp_dir().join(format!("quokka-preview-pdf-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("document.PDF");
+        fs::write(&path, crate::app::pdf::tests::sample(2)).unwrap();
+        let cancel = AtomicBool::new(false);
+        match load(&path, &cancel, 1024).unwrap() {
+            (Content::Pdf { pixels, dimensions, pages, data }, info) => {
+                assert_eq!((pages, dimensions), (2, (267, 133)));
+                assert_eq!(pixels.size, [1024, 512]);
+                assert_eq!(data.len() as u64, fs::metadata(&path).unwrap().len());
+                assert!(info.contains("PDF"), "{info}");
+            }
+            _ => panic!("expected a PDF"),
+        }
+        let archive = root.join("docs.zip");
+        let mut writer = quokka_infra::zip::ZipWriter::create(&archive).unwrap();
+        writer.add_file("docs/document.pdf", &mut fs::File::open(&path).unwrap(), None, |_| Ok(())).unwrap();
+        writer.finish().unwrap();
+        assert!(matches!(load(&archive.join("docs/document.pdf"), &cancel, 1024).unwrap().0, Content::Pdf { pages: 2, .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn text_binary_and_cancelled_previews() {
         let path =
@@ -511,6 +741,35 @@ mod tests {
     }
 
     #[test]
+    fn media_is_played_from_disk_or_from_a_temporary_copy() {
+        let root = std::env::temp_dir().join(format!("quokka-preview-media-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let song = root.join("song.MP3");
+        fs::write(&song, b"not really audio").unwrap();
+        match load(&song, &cancel, 4096).unwrap() {
+            (Content::Media { file, temp: false }, info) => {
+                assert_eq!(file, song);
+                assert!(info.ends_with("MP3"), "{info}");
+            }
+            _ => panic!("a local file is played in place"),
+        }
+        let archive = root.join("media.zip");
+        let mut writer = quokka_infra::zip::ZipWriter::create(&archive).unwrap();
+        writer.add_file("clip.mp4", &mut std::io::Cursor::new(b"video bytes".as_slice()), None, |_| Ok(())).unwrap();
+        writer.finish().unwrap();
+        match load(&archive.join("clip.mp4"), &cancel, 4096).unwrap() {
+            (Content::Media { file, temp: true }, _) => {
+                assert_eq!(fs::read(&file).unwrap(), b"video bytes");
+                assert_eq!(file.extension().unwrap(), "mp4", "the engine picks the format by extension");
+                fs::remove_file(file).unwrap();
+            }
+            _ => panic!("a file in a ZIP folder is copied out"),
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_archives_and_unsupported_files_on_disk_and_in_zip() {
         let root =
             std::env::temp_dir().join(format!("quokka-preview-types-{}", std::process::id()));
@@ -523,7 +782,6 @@ mod tests {
             "document.pdf",
             "document.docx",
             "app.exe",
-            "music.mp3",
             "unknown.xyz",
         ] {
             let path = root.join(name);

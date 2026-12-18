@@ -1,6 +1,6 @@
 [package]
 name = "quokka-infra"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Quokka infrastructure: std::fs and Windows shell adapters for the core ports, ZIP, file search, clipboard, icons."
 
@@ -43,6 +43,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Security_Credentials",
     "Win32_System_Threading",
+    "Win32_System_Registry",
 ] }
 
 [dev-dependencies]

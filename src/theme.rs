@@ -182,6 +182,8 @@ pub struct Appearance {
     pub font: String,
     /// Corner rounding in percent of the designed radii: 100 — as designed, 0 — square.
     pub rounding: u8,
+    /// Interface scale in percent on top of the Windows display scale (see [`SCALES`]).
+    pub scale: u16,
     pub theme: ThemeMode,
     /// Colour preset of the light theme.
     pub light_preset: ColorPreset,
@@ -194,6 +196,7 @@ impl Default for Appearance {
         Appearance {
             font: DEFAULT_FONT.into(),
             rounding: 100,
+            scale: 100,
             theme: ThemeMode::Light,
             light_preset: ColorPreset::Classic,
             dark_preset: ColorPreset::Classic,
@@ -209,6 +212,14 @@ impl Appearance {
             ThemeMode::Dark => self.dark_preset,
         }
     }
+}
+
+/// Interface scales offered in the settings, in percent.
+pub const SCALES: [u16; 9] = [75, 85, 90, 100, 110, 125, 150, 175, 200];
+
+/// A stored scale brought into the range the settings offer.
+pub fn clamp_scale(scale: u16) -> u16 {
+    scale.clamp(SCALES[0], SCALES[SCALES.len() - 1])
 }
 
 static DARK: AtomicBool = AtomicBool::new(false);
@@ -513,6 +524,8 @@ fn setup_fonts(ctx: &egui::Context, font: &str) {
 /// Install fonts, colours and the egui style. Called at start-up and again
 /// whenever the appearance settings change.
 pub fn apply(ctx: &egui::Context, look: &Appearance) {
+    // the interface scale comes only from the settings, not from egui's Ctrl+Plus / Ctrl+Minus
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     setup_fonts(ctx, &look.font);
     apply_style(ctx, look);
 }
@@ -523,6 +536,10 @@ pub fn apply_style(ctx: &egui::Context, look: &Appearance) {
     let preset = ColorPreset::ALL.iter().position(|p| *p == look.preset()).unwrap_or(0);
     PRESET.store(preset as u8, Ordering::Relaxed);
     ROUNDING.store((f32::from(look.rounding.min(100)) / 100.0).to_bits(), Ordering::Relaxed);
+    let zoom = f32::from(clamp_scale(look.scale)) / 100.0;
+    if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
+        ctx.set_zoom_factor(zoom);
+    }
     let dark = is_dark();
 
     let mut style = (*ctx.global_style()).clone();

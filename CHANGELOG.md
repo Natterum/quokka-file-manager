@@ -2,6 +2,36 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-12-18
+
+### Added
+
+- Zooming pictures in the viewer (F3) and in quick view (Ctrl+Q): zoom modes "Fit", "Fill", "Width" (as wide as the window, scrolled from the top) and "100 %", − / + buttons and a zoom slider from 5 % to 3200 %. The mouse wheel and a touchpad pinch zoom towards the pointer, dragging pans the picture, and a double-click switches between "Fit" and 100 %. In the viewer the + / − / 0 keys work too. 100 % now means the picture's own size; quick view goes back to "Fit" for every new picture.
+- The panes can be resized by dragging the divider between them; double-click the divider to make them equal again. The split is remembered. The resize cursor appears after the pointer has rested on the divider for 0.1 s, so moving the mouse across it changes nothing; on hover the line fades to a stronger shade, and while it is held it takes the theme's accent colour.
+- "Settings → General → Start with Windows" starts Quokka when you sign in. The setting is stored in Windows itself, so turning it off in Task Manager shows here too.
+- "Settings → Appearance → Interface scale" makes the whole interface larger or smaller (75–200 %) on top of the Windows display scale.
+- Markdown files (`.md`, `.markdown`) are shown rendered in the viewer (F3) and in quick view (Ctrl+Q): headings, bold, italic and struck-out text, inline code and code blocks, lists and task lists, quotes, tables and links (web links open in the browser). A "Markdown / Text" switch above the text shows the source instead; the choice is kept until Quokka closes.
+- Search in the text of the viewer and quick view, for Markdown and any other text file: all matches are highlighted, the current one stands out and is scrolled into view, with a "3 / 12" counter. Enter and Shift+Enter (or the arrow buttons) go to the next and previous match, Esc clears the search. In the viewer Ctrl+F puts the cursor into the search field, which already has it when the viewer opens; in quick view click the field.
+- PDF files are shown in the viewer (F3) and in quick view (Ctrl+Q), also from ZIP archives and servers. Pages are drawn by the PDF renderer built into Windows, so nothing extra is installed. The viewer has ◀ / ▶ buttons, a "Page 3 / 12" counter and the PgUp / PgDn / Home / End keys, and zooms like pictures. Quick view shows the first page. Password-protected and damaged PDFs get a clear message.
+- Audio and video play in the viewer (F3): MP3, AAC, FLAC, WAV, WMA, MP4, MKV, MOV, AVI, WMV and other formats Windows itself plays, also from ZIP archives and servers (copied to a temporary file first, up to 512 MB). Playback uses the media engine built into Windows, so nothing extra is installed; codecs added from the Microsoft Store (such as HEVC) work too. The player has a play / pause button, a position slider and a volume slider; Space pauses, ← / → jump 5 seconds, ↑ / ↓ change the volume, and a click on the video pauses it. The volume is remembered, also after a restart.
+- Audio and video also play in quick view (Ctrl+Q): the file under the cursor plays in the pane and stops when the cursor moves on. Use the mouse there (play / pause, position, volume, a click on the video); the arrow keys and Space keep moving through the file list.
+- "Settings → General → Audio and video → Autoplay" chooses whether music and video start as soon as they are opened, in the viewer and in quick view. When it is off, a video waits on its first frame.
+- Folder sizes calculated with Alt+Enter are remembered for the session: coming back to a folder, or opening it in the other pane or another tab, shows them again without a new calculation. A size is forgotten when Quokka copies, moves, deletes or extracts something inside the folder, when Windows reports a change in the folder shown, when the folder's own contents change, and after 30 minutes, so changes made by other programs deep inside it do not stay hidden for long. Alt+Enter always calculates again.
+- The MSI installer has an "Additional tasks" page with "Create a desktop shortcut". The choice is kept on upgrades, including the silent ones started by the built-in updater; `msiexec /i … DESKTOPSHORTCUT=0` skips the shortcut.
+
+### Changed
+
+- The "View and files" settings page is now called "General".
+- Ctrl+Plus and Ctrl+Minus no longer change the size of the interface by accident; use "Settings → Appearance → Interface scale" instead.
+
+### Fixed
+
+- Touchpad scrolling lagged behind the fingers and stopped with a jolt when they lifted. Touchpad scrolling now follows the fingers exactly and coasts to a smooth stop.
+- Files from a server or a ZIP archive can no longer be written outside the chosen folder. A name such as `..\x` or `C:\x` in a server listing, or a Windows device name such as `NUL`, is refused, and extracting or copying never writes through an existing symbolic link or junction in the destination. When copying, moving or deleting on servers, a name in a server listing that contains `/` or `\` or is `..` is refused too, so it cannot reach outside the target folder on the same or another server.
+- Closing a minimised Quokka from the taskbar while copying or another operation was running quit at once and interrupted it. Now Quokka asks first, as it does for an open window, and brings the window back from the taskbar or the tray to ask.
+- The tray icon could be missing after signing in to Windows, when Explorer was still busy starting up.
+- Uploading a folder that holds a file whose name Windows does not normally allow (such as `file.` or `aux.txt`) stops with an error naming that file. Before, Windows read such a name as a different one, so the upload failed with an unclear error or sent another file.
+
 ## [0.5.0] — 2026-12-03
 
 ### Added

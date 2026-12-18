@@ -64,4 +64,6 @@ pub struct Services {
     pub fs: Arc<dyn FileSystem>,
     pub watcher: Option<Arc<dyn Watcher>>,
     pub waker: Waker,
+    /// Folder sizes calculated so far, shared by all tabs.
+    pub sizes: crate::folder_size::SizeCache,
 }

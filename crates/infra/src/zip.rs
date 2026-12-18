@@ -227,12 +227,7 @@ impl ReadEntry {
             match part {
                 "" | "." => continue,
                 ".." => return None,
-                p if p.contains([':', '\0']) || p.ends_with(['.', ' ']) => return None,
-                p if {
-                    let base = p.split('.').next().unwrap_or("").to_ascii_uppercase();
-                    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") ||
-                        (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && matches!(base.as_bytes()[3], b'1'..=b'9'))
-                } => return None,
+                p if !crate::safe_fs::is_plain_name(p) => return None,
                 p => out.push(p),
             }
         }
@@ -423,6 +418,43 @@ mod tests {
         let mut got = Vec::new();
         r.extract(1, &mut got, |_| Ok(())).unwrap();
         assert_eq!(got, data.as_bytes());
+    }
+
+    /// Every entry name an archive may carry must either stay below the destination as
+    /// plain Windows names or be refused.
+    #[test]
+    fn safe_path_table() {
+        let entry = |name: &str| ReadEntry {
+            name: name.into(),
+            dir: false,
+            size: 0,
+            csize: 0,
+            crc: 0,
+            method: 0,
+            encrypted: false,
+            offset: 0,
+            time: 0,
+            date: 0,
+        };
+        let p = |parts: &[&str]| parts.iter().collect::<std::path::PathBuf>();
+        for (name, want) in [
+            ("a.txt", p(&["a.txt"])),
+            ("dir/sub/a.txt", p(&["dir", "sub", "a.txt"])),
+            ("dir\\sub\\a.txt", p(&["dir", "sub", "a.txt"])),
+            ("./dir//a.txt", p(&["dir", "a.txt"])),
+            ("папка/файл.txt", p(&["папка", "файл.txt"])),
+            (".hidden/a..b", p(&[".hidden", "a..b"])),
+        ] {
+            assert_eq!(entry(name).safe_path(), Some(want), "{name:?}");
+        }
+        for bad in [
+            "", "/", ".", "./", "/abs.txt", "\\abs.txt", "//server/share/x", "\\\\server\\share\\x", "C:/x.txt", "C:\\x.txt",
+            "C:x.txt", "../evil.txt", "..\\evil.txt", "a/../../evil.txt", "a\\..\\..\\evil.txt", "a/..", "NUL", "NUL/x.txt",
+            "dir/con.txt", "COM1/x", "lpt9.log", "f.txt:ads", "dir/f.txt::$DATA", "dir./x", "dir /x", "x.", "x ", "a*b", "a?b",
+            "a|b", "a<b", "a>b", "a\"b", "a\0b", "a\nb",
+        ] {
+            assert_eq!(entry(bad).safe_path(), None, "{bad:?}");
+        }
     }
 
     #[test]

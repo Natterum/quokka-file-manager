@@ -123,7 +123,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      # Only whether the secret is set; the token itself goes to the submit step alone.
+      HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -149,15 +150,33 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # A fixed release of wingetcreate, checked against its SHA-256 before it runs.
+      # To update: take the version and the asset digest from
+      # https://github.com/microsoft/winget-create/releases (the "sha256:" next to wingetcreate.exe).
+      - name: Download wingetcreate
+        if: env.HAS_WINGET_TOKEN == 'true'
+        env:
+          WINGETCREATE_VERSION: v1.28.1.0
+          WINGETCREATE_SHA256: 63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/microsoft/winget-create/releases/download/$env:WINGETCREATE_VERSION/wingetcreate.exe"
+          Invoke-WebRequest $url -OutFile wingetcreate.exe
+          $actual = (Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash
+          if ($actual -ne $env:WINGETCREATE_SHA256) {
+            Remove-Item wingetcreate.exe -Force
+            throw "wingetcreate.exe SHA-256 mismatch: expected $env:WINGETCREATE_SHA256, got $actual"
+          }
+
       # Opens a pull request in microsoft/winget-pkgs. Needs the WINGET_TOKEN secret:
       # a classic personal access token with the public_repo scope.
       - name: Submit to winget-pkgs
-        if: env.WINGET_TOKEN != ''
+        if: env.HAS_WINGET_TOKEN == 'true'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
           $dir = "release/winget/manifests/n/Natterum/QuokkaFileManager/$($env:RELEASE_TAG.TrimStart('v'))"
           ./wingetcreate.exe submit --token $env:WINGET_TOKEN --prtitle "New version: Natterum.QuokkaFileManager $($env:RELEASE_TAG.TrimStart('v'))" $dir
           if ($LASTEXITCODE -ne 0) { throw 'winget submission failed.' }

@@ -84,6 +84,8 @@ pub struct Settings {
     /// Widths by column id minus one; «Имя» takes the rest.
     pub col_widths: [[f32; COLUMN_COUNT - 1]; 2],
     pub columns: [ColumnLayout; 2],
+    /// Share of the window width taken by the left pane in two-pane mode.
+    pub pane_split: f32,
     /// Recent name masks of the group rename (Ctrl+M), newest first.
     pub rename_masks: Vec<String>,
     /// Reopen the tabs of the last session on start.
@@ -112,6 +114,14 @@ pub struct Settings {
     pub hotkeys: std::collections::BTreeMap<String, String>,
     /// Font, corner rounding and colour theme.
     pub appearance: Appearance,
+    /// Volume of the audio and video player in the viewer (0…1).
+    pub media_volume: f32,
+    /// Audio and video start playing as soon as they are opened (F3, Ctrl+Q).
+    pub media_autoplay: bool,
+    /// The player's repeat button: the file plays again from the start.
+    pub media_loop: bool,
+    /// The player's visualiser button: bars of the music's spectrum.
+    pub media_visualizer: bool,
 }
 
 /// A saved server connection.
@@ -142,6 +152,11 @@ pub struct Session {
     pub cur: [usize; 2],
     /// Active pane.
     pub active: usize,
+}
+
+/// A stored pane split brought into a sane range (also replaces NaN).
+pub fn clamp_split(split: f32) -> f32 {
+    if split.is_finite() { split.clamp(0.1, 0.9) } else { 0.5 }
 }
 
 pub const DEFAULT_COL_WIDTHS: [f32; COLUMN_COUNT - 1] = [170.0, 100.0, 150.0, 170.0, 170.0, 100.0, 110.0];
@@ -235,6 +250,7 @@ impl Default for Settings {
             find_texts: Vec::new(),
             col_widths: [DEFAULT_COL_WIDTHS; 2],
             columns: std::array::from_fn(|_| ColumnLayout::default()),
+            pane_split: 0.5,
             rename_masks: Vec::new(),
             restore_session: true,
             tray_icon: true,
@@ -248,6 +264,10 @@ impl Default for Settings {
             update_skip: String::new(),
             hotkeys: Default::default(),
             appearance: Appearance::default(),
+            media_volume: 1.0,
+            media_autoplay: true,
+            media_loop: false,
+            media_visualizer: true,
         }
     }
 }
@@ -454,6 +474,11 @@ impl Settings {
                 ["show_hidden", v] => s.show_hidden = flag(v),
                 ["associated_icons", v] => s.associated_icons = flag(v),
                 ["dual", v] => s.dual = flag(v),
+                ["pane_split", v] => s.pane_split = v.parse().map_or(0.5, clamp_split),
+                ["media_autoplay", v] => s.media_autoplay = flag(v),
+                ["media_loop", v] => s.media_loop = flag(v),
+                ["media_visualizer", v] => s.media_visualizer = flag(v),
+                ["media_volume", v] => s.media_volume = v.parse().ok().filter(|v: &f32| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0)),
                 ["regex", v] => s.regex = flag(v),
                 ["case_sensitive", v] => s.case_sensitive = flag(v),
                 ["show_drives", v] => s.show_drives = flag(v),
@@ -475,6 +500,7 @@ impl Settings {
                 ["language", v] => s.language = Lang::from_key(v).unwrap_or(s.language),
                 ["font", v] if !v.is_empty() => s.appearance.font = unesc(v),
                 ["rounding", v] => s.appearance.rounding = v.parse::<u8>().map_or(100, |r| r.min(100)),
+                ["ui_scale", v] => s.appearance.scale = v.parse::<u16>().map_or(100, crate::theme::clamp_scale),
                 ["theme", v] => s.appearance.theme = ThemeMode::from_key(v).unwrap_or_default(),
                 ["preset_light", v] => s.appearance.light_preset = ColorPreset::from_key(v).unwrap_or_default(),
                 ["preset_dark", v] => s.appearance.dark_preset = ColorPreset::from_key(v).unwrap_or_default(),
@@ -557,6 +583,11 @@ impl Settings {
             b(self.sidebar_labels),
             esc(&self.editor)
         );
+        out.push_str(&format!("pane_split\t{:.4}\n", clamp_split(self.pane_split)));
+        out.push_str(&format!("media_volume\t{:.2}\n", self.media_volume.clamp(0.0, 1.0)));
+        out.push_str(&format!("media_autoplay\t{}\n", if self.media_autoplay { 1 } else { 0 }));
+        out.push_str(&format!("media_loop\t{}\n", if self.media_loop { 1 } else { 0 }));
+        out.push_str(&format!("media_visualizer\t{}\n", if self.media_visualizer { 1 } else { 0 }));
         for (key, w) in ["col_widths_left", "col_widths_right"].iter().zip(self.col_widths) {
             out.push_str(&format!("{key}\t{}\n", w.map(|v| format!("{v:.0}")).join("\t")));
         }
@@ -586,9 +617,10 @@ update_skip	{}
             esc(&self.update_skip)
         ));
         out.push_str(&format!(
-            "font\t{}\nrounding\t{}\ntheme\t{}\npreset_light\t{}\npreset_dark\t{}\n",
+            "font\t{}\nrounding\t{}\nui_scale\t{}\ntheme\t{}\npreset_light\t{}\npreset_dark\t{}\n",
             esc(&self.appearance.font),
             self.appearance.rounding.min(100),
+            crate::theme::clamp_scale(self.appearance.scale),
             self.appearance.theme.key(),
             self.appearance.light_preset.key(),
             self.appearance.dark_preset.key()
@@ -748,7 +780,25 @@ mod tests {
             cur: [1, 0],
             active: 1,
         };
+        s.pane_split = 0.375;
+        s.media_volume = 0.35;
         let r = Settings::from_text(&s.to_text());
+        assert_eq!(r.pane_split, 0.375);
+        assert_eq!(r.media_volume, 0.35);
+        assert_eq!(Settings::from_text("media_volume\t7\n").media_volume, 1.0);
+        assert_eq!(Settings::from_text("media_volume\tNaN\n").media_volume, 1.0);
+        assert_eq!(Settings::from_text("").media_volume, 1.0);
+        assert!(Settings::from_text("").media_autoplay, "on by default");
+        s.media_autoplay = false;
+        assert!(!Settings::from_text(&s.to_text()).media_autoplay);
+        assert!(!Settings::from_text("").media_loop, "off by default");
+        s.media_loop = true;
+        assert!(Settings::from_text(&s.to_text()).media_loop);
+        assert!(Settings::from_text("").media_visualizer, "on by default");
+        s.media_visualizer = false;
+        assert!(!Settings::from_text(&s.to_text()).media_visualizer);
+        assert_eq!(Settings::from_text("pane_split\tNaN\n").pane_split, 0.5);
+        assert_eq!(Settings::from_text("pane_split\t2\n").pane_split, 0.9);
         assert_eq!(r.session, s.session);
         assert_eq!(r.rename_masks, s.rename_masks);
         assert!(r.close_to_tray && r.multi_instance && !r.tray_icon);
@@ -761,13 +811,14 @@ mod tests {
         s.appearance = Appearance {
             font: "segoe".into(),
             rounding: 35,
+            scale: 125,
             theme: ThemeMode::Dark,
             light_preset: ColorPreset::Forest,
             dark_preset: ColorPreset::Lavender,
         };
         assert_eq!(Settings::from_text(&s.to_text()).appearance, s.appearance);
-        let bad = Settings::from_text("rounding\t250\ntheme\tneon\npreset_light\tneon\n").appearance;
-        assert_eq!((bad.rounding, bad.theme, bad.light_preset), (100, ThemeMode::Light, ColorPreset::Classic));
+        let bad = Settings::from_text("rounding\t250\nui_scale\t900\ntheme\tneon\npreset_light\tneon\n").appearance;
+        assert_eq!((bad.rounding, bad.scale, bad.theme, bad.light_preset), (100, 200, ThemeMode::Light, ColorPreset::Classic));
     }
 
     #[test]

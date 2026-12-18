@@ -45,7 +45,7 @@ mod imp {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-        NIM_DELETE, NOTIFYICONDATAW,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -123,7 +123,10 @@ mod imp {
         let n = tip.len().min(tooltip.len() - 1);
         tooltip[..n].copy_from_slice(&tip[..n]);
         nid.szTip = tooltip;
-        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
+        // NIM_ADD may time out on a busy Explorer (e.g. right after logon) and report a
+        // failure although the icon was added; then a repeated NIM_ADD keeps failing.
+        // NIM_MODIFY succeeds exactly when the icon is there.
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
     }
 
     /// Show or remove the tray icon.
@@ -285,4 +288,4 @@ mod imp {
     }
 }
 
-pub use imp::{forward_to_running, hide_window, icon_shown, install, set_icon};
+pub use imp::{forward_to_running, hide_window, icon_shown, install, set_icon, show_window};
