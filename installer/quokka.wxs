@@ -41,6 +41,23 @@
       <Directory Id="INSTALLFOLDER" Name="Quokka File Manager" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!--
+      "Create a desktop shortcut" on the ShortcutsDlg page (checked by default). The
+      choice is kept in the registry, so an upgrade (also the silent one started by the
+      built-in updater) neither brings back a shortcut the user declined nor adds one to
+      a copy installed before this option existed. From the command line:
+      msiexec /i quokka.msi DESKTOPSHORTCUT=0
+    -->
+    <Property Id="DESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="PREVDESKTOPSHORTCUT">
+      <RegistrySearch Id="FindDesktopShortcut" Root="HKLM" Key="Software\Natterum\Quokka File Manager"
+                      Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <!-- an unset property is how a checkbox is cleared: [NoSuchProperty] formats to nothing -->
+    <SetProperty Id="DESKTOPSHORTCUT" Value="[NoSuchProperty]" After="AppSearch" Sequence="both"
+                 Condition="PREVDESKTOPSHORTCUT = &quot;0&quot; OR (PREVIOUSFOLDER AND NOT PREVDESKTOPSHORTCUT)" />
 
     <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
       <Component Id="QuokkaExe">
@@ -62,6 +79,17 @@
       <Component Id="License">
         <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE.txt" KeyPath="yes" />
       </Component>
+      <Component Id="DesktopShortcut" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcutLink" Directory="DesktopFolder" Name="Quokka File Manager"
+                  Description="Two-pane file manager" Target="[INSTALLFOLDER]quokka.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Natterum\Quokka File Manager" Name="DesktopShortcut"
+                       Type="string" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="NoDesktopShortcut" Condition="NOT (DESKTOPSHORTCUT = &quot;1&quot;)">
+        <RegistryValue Root="HKLM" Key="Software\Natterum\Quokka File Manager" Name="DesktopShortcut"
+                       Type="string" Value="0" KeyPath="yes" />
+      </Component>
       <Component Id="InstallFolderRegistry">
         <RegistryValue Root="HKLM" Key="Software\Natterum\Quokka File Manager" Name="InstallFolder"
                        Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
@@ -80,6 +108,30 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <CustomAction Id="LaunchQuokka" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]quokka.exe&quot;" Return="asyncNoWait" Impersonate="yes" />
     <UI>
+      <!-- extra page between the folder and "Ready to install": additional tasks -->
+      <Dialog Id="ShortcutsDlg" Width="370" Height="270" Title="!(loc.InstallDirDlg_Title)">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Additional tasks" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Choose what else Setup should do." />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="20" Y="60" Width="330" Height="18"
+                 Property="DESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a &amp;desktop shortcut" />
+      </Dialog>
+      <!-- a later NewDialog of the same button wins over the one WixUI_InstallDir publishes -->
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="ShortcutsDlg" Order="10"
+               Condition="WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID = &quot;1&quot;" />
+      <Publish Dialog="ShortcutsDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" />
+      <Publish Dialog="ShortcutsDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ShortcutsDlg" Order="10"
+               Condition="NOT Installed" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchQuokka"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
     </UI>
