@@ -230,12 +230,22 @@ impl Panel {
     fn apply(&mut self, l: Loaded) {
         let keep_path = self.after.keep.take().or_else(|| self.current().map(|e| e.path.clone()));
         self.all = l.entries;
-        // a refresh of the same folder (often triggered by unrelated changes on disk)
-        // keeps the folder sizes already calculated and the scans still running
-        if !self.folder_sizes.sizes.is_empty() {
-            for e in self.all.iter_mut().filter(|e| e.is_dir && !e.is_parent) {
-                if let Some(size) = self.folder_sizes.sizes.get(&e.path) {
+        // folder sizes calculated earlier (in this tab or another) come from the
+        // shared cache, which forgets those changed since; a refresh of the same
+        // folder keeps the scans still running
+        let mut sized = false;
+        for e in self.all.iter_mut().filter(|e| e.is_dir && !e.is_parent && !e.is_drive) {
+            if self.folder_sizes.pending.contains(&e.path) {
+                continue;
+            }
+            match self.services.sizes.get(&e.path, e.modified) {
+                Some(size) => {
+                    self.folder_sizes.sizes.insert(e.path.clone(), size);
                     e.size = size.bytes;
+                    sized = true;
+                }
+                None => {
+                    self.folder_sizes.sizes.remove(&e.path);
                 }
             }
         }
@@ -246,7 +256,7 @@ impl Panel {
         self.error = l.error;
         self.loaded_at = Instant::now();
         self.load_cost = l.cost;
-        if l.sort != Some((self.sort, self.asc)) {
+        if l.sort != Some((self.sort, self.asc)) || (sized && self.sort == SortKey::Size) {
             // the sort order changed while the listing was being read
             entry::sort(&mut self.all, self.sort, self.asc);
         }
@@ -298,6 +308,9 @@ impl Panel {
         self.finish_loading(None);
         self.poll_sizes();
         if self.changed.load(Ordering::Relaxed) && self.loading.is_none() {
+            if self.results.is_none() && !self.is_pc() {
+                self.services.sizes.changed_in(&self.path);
+            }
             if !shown {
                 self.stale = true;
                 self.changed.store(false, Ordering::Relaxed);
@@ -530,6 +543,12 @@ impl Panel {
         let rows: Vec<(usize, u64)> =
             updates.iter().filter_map(|(path, size)| index.get(path.as_path()).map(|&i| (i, size.bytes))).collect();
         drop(index);
+        for &(i, _) in &rows {
+            let e = &self.all[i];
+            if let Some(size) = self.folder_sizes.sizes.get(&e.path) {
+                self.services.sizes.put(&e.path, *size, e.modified);
+            }
+        }
         for (i, bytes) in rows {
             self.all[i].size = bytes;
         }
@@ -750,6 +769,40 @@ mod tests {
         left.wait_loaded();
         assert!(left.folder_sizes.sizes.is_empty());
         assert!(left.folder_sizes.pending.is_empty());
+    }
+
+    #[test]
+    fn calculated_sizes_are_remembered_across_folders_and_tabs() {
+        let fs = FakeFs::new();
+        fs.file("/r/a/x", 3);
+        fs.file("/r/b/y", 4);
+        let services = fs.services();
+        let mut p = Panel::new(PathBuf::from("/r"), false, services.clone());
+        p.wait_loaded();
+        assert_eq!(p.calculate_sizes(true), 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p.folder_sizes.pending.is_empty() {
+            p.poll_sizes();
+            assert!(Instant::now() < deadline, "folder scan timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // leave and come back: the sizes are shown without a new scan
+        p.navigate(PathBuf::from("/r/a")).unwrap();
+        p.wait_loaded();
+        p.navigate(PathBuf::from("/r")).unwrap();
+        p.wait_loaded();
+        assert!(p.folder_sizes.pending.is_empty());
+        assert_eq!(p.all.iter().find(|e| e.name == "b").unwrap().size, 4);
+        // another tab of the same folder sees them too
+        let mut other = Panel::new(PathBuf::from("/r"), false, services.clone());
+        other.wait_loaded();
+        assert_eq!(other.all.iter().find(|e| e.name == "a").unwrap().size, 3);
+        // a removed folder's size is forgotten
+        services.sizes.removed(Path::new("/r/a"));
+        other.reload();
+        other.wait_loaded();
+        assert_eq!(other.all.iter().find(|e| e.name == "a").unwrap().size, 0);
+        assert_eq!(other.all.iter().find(|e| e.name == "b").unwrap().size, 4);
     }
 
     /// Regression: a refresh while sizes were being calculated cancelled the whole scan.

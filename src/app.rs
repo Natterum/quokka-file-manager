@@ -32,6 +32,10 @@ mod find;
 mod menubar;
 mod rename;
 mod preview;
+mod pdf;
+mod media;
+mod spectrum;
+mod markdown;
 mod columns;
 mod remote;
 mod updates;
@@ -46,6 +50,8 @@ mod queue_ui;
 mod settings;
 mod sidebar;
 mod table;
+mod touchpad;
+mod zoomview;
 mod toast;
 mod widgets;
 use dialogs::*;
@@ -322,6 +328,11 @@ pub struct QuokkaApp {
     update_inbox: updates::Inbox,
     /// A newer release found by the start-up check, shown when no dialog is open.
     update_offer: Option<quokka_infra::update::Release>,
+    /// Quokka starts when the user signs in to Windows (kept in the registry, not in
+    /// the settings file).
+    autostart: bool,
+    /// Touchpad scrolling: exact deltas and coasting after the fingers lift.
+    touchpad: touchpad::Touchpad,
 }
 
 /// The UI's implementation of the core "redraw" signal.
@@ -335,6 +346,10 @@ impl QuokkaApp {
         let home = config::home();
         let settings = Settings::load();
         theme::apply(&cc.egui_ctx, &settings.appearance);
+        media::set_saved_volume(settings.media_volume);
+        media::set_autoplay(settings.media_autoplay);
+        media::set_repeat(settings.media_loop);
+        media::set_visualizer(settings.media_visualizer);
         hotkeys::install(hotkeys::Keymap::with_overrides(&settings.hotkeys));
         let services = quokka_infra::services(waker(&cc.egui_ctx));
         let drives = services.fs.drives();
@@ -407,7 +422,11 @@ impl QuokkaApp {
             exit_requested: false,
             update_inbox: Default::default(),
             update_offer: None,
+            autostart: quokka_infra::autostart::is_enabled(),
+            touchpad: Default::default(),
         };
+        // a moved portable copy or a new install folder keeps starting with Windows
+        quokka_infra::autostart::refresh();
         app.refresh_drive_space();
         if updated {
             app.toast(trf!("Quokka обновлена до версии {}", "Quokka has been updated to version {}", env!("CARGO_PKG_VERSION")), false);
@@ -663,11 +682,17 @@ impl eframe::App for QuokkaApp {
             });
             raw.events.push(egui::Event::PointerGone);
         }
+        let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        let line = ctx.options(|o| o.input_options.line_scroll_speed);
+        if let Some(after) = self.touchpad.filter(&mut raw.events, now, line) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(after));
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = &ui.ctx().clone();
-        begin_row_clicks(ctx);
+    /// Runs every frame, also while the window is minimised or hidden in the tray, when
+    /// eframe skips `ui`. A close request must be handled here: closing a minimised
+    /// window from the taskbar never reaches `ui`, and without a `CancelClose` eframe quits.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.hwnd == 0 {
             self.hwnd = crate::dnd::window_handle(frame);
         }
@@ -680,6 +705,8 @@ impl eframe::App for QuokkaApp {
             crate::tray::hide_window();
         } else if close && !self.allow_close && self.queue.is_active() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // the question needs a visible window
+            crate::tray::show_window();
             if matches!(self.modal, Modal::None) {
                 self.modal = Modal::ConfirmQuit;
             } else {
@@ -689,6 +716,11 @@ impl eframe::App for QuokkaApp {
         if close {
             self.exit_requested = false;
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        begin_row_clicks(ctx);
         self.poll_queue(ctx);
         self.poll_updates();
         self.poll_drives();
@@ -710,7 +742,8 @@ impl eframe::App for QuokkaApp {
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.idle() {
+        // a player in full screen takes the keys (see `media::fullscreen`)
+        if self.idle() && !media::fullscreen() {
             self.handle_keys(ctx);
             // Keyboard commands run before drawing, so this very frame shows the moved
             // cursor. Deferred to the end of the frame they used to show up only on the
@@ -742,6 +775,8 @@ impl eframe::App for QuokkaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // quitting with a video open in the viewer
+        self.remember_media_volume();
         self.save_session();
         crate::tray::set_icon(false);
     }

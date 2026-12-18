@@ -202,6 +202,9 @@ impl QuokkaApp {
             self.release_idle_sites();
         }
         let dirs: Vec<PathBuf> = finished.iter().flat_map(|f| f.spec.touched_dirs()).collect();
+        for f in &finished {
+            forget_sizes(&self.services.sizes, &f.spec);
+        }
         self.reload_dirs(&dirs);
         for f in &finished {
             if let (OpSpec::Copy { sources, dest, .. }, Ok(_)) = (&f.spec, &f.result) {
@@ -288,5 +291,34 @@ impl QuokkaApp {
                 QueueOp::Down(id) => self.queue.shift(id, false),
             }
         }
+    }
+}
+
+/// Drop the cached folder sizes an operation made wrong: of the folders it wrote
+/// into and those above them, and of whole folders it removed or replaced.
+fn forget_sizes(cache: &quokka_core::folder_size::SizeCache, spec: &OpSpec) {
+    for dir in spec.touched_dirs() {
+        cache.changed_in(&dir);
+    }
+    let into = |sources: &[PathBuf], dest: &Path| -> Vec<PathBuf> {
+        sources.iter().filter_map(|s| s.file_name().map(|n| dest.join(n))).collect()
+    };
+    let gone: Vec<PathBuf> = match spec {
+        OpSpec::Copy { sources, dest, .. } => into(sources, dest),
+        OpSpec::Move { sources, dest, .. } => {
+            let mut v = sources.clone();
+            v.extend(into(sources, dest));
+            v
+        }
+        OpSpec::Delete { sources } | OpSpec::Recycle { sources } => sources.clone(),
+        OpSpec::Restore { originals } => originals.clone(),
+        OpSpec::MoveBack { pairs } => pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect(),
+        OpSpec::Zip { .. } => Vec::new(),
+        OpSpec::Unzip { dest, .. } => vec![dest.clone()],
+        OpSpec::ConvertImages { sources, dest: None, .. } => sources.clone(),
+        OpSpec::ConvertImages { dest: Some(dest), .. } => vec![dest.clone()],
+    };
+    for path in gone {
+        cache.removed(&path);
     }
 }

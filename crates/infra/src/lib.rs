@@ -3,6 +3,7 @@
 //! (clipboard, drag and drop, icons) and engines with their own I/O (ZIP, search).
 
 pub mod archive;
+pub mod autostart;
 pub mod clipboard;
 pub mod drives;
 pub mod creds;
@@ -14,6 +15,7 @@ pub mod pick;
 pub mod imgconv;
 pub mod mtp;
 pub mod rename;
+pub mod safe_fs;
 pub mod search;
 pub mod sftp;
 #[cfg(test)]
@@ -41,5 +43,6 @@ pub fn services(waker: Waker) -> Services {
         fs: Arc::new(stdfs::StdFs),
         watcher: Some(Arc::new(watcher::NotifyWatcher)),
         waker,
+        sizes: Default::default(),
     }
 }

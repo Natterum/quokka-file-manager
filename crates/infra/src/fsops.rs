@@ -367,19 +367,20 @@ pub fn start_unzip(archive: PathBuf, dest: PathBuf, overwrite: bool, waker: Wake
                 continue;
             };
             let target = dest.join(&rel);
+            // Folders are created level by level and never through an existing link
+            // or junction, so an ordinary entry name cannot write outside `dest`.
             if z.entries[i].dir {
-                fs::create_dir_all(&target).map_err(|e| err_msg(e, &target))?;
+                crate::safe_fs::create_dirs_below(&dest, &rel).map_err(|e| err_msg(e, &target))?;
                 continue;
             }
             rep.current = name_of(&target);
             rep.tick(false);
+            crate::safe_fs::create_dirs_below(&dest, rel.parent().unwrap_or(Path::new(""))).map_err(|e| err_msg(e, &target))?;
+            crate::safe_fs::ensure_not_link(&target).map_err(|e| err_msg(e, &target))?;
             if target.exists() && !overwrite {
                 rep.skipped += 1;
                 rep.done += z.entries[i].size;
                 continue;
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| err_msg(e, parent))?;
             }
             let modified = z.entries[i].modified();
             let result = (|| -> io::Result<()> {
@@ -842,6 +843,56 @@ mod queue_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    fn finish(mut job: Job) -> Result<String, String> {
+        for _ in 0..1000 {
+            job.poll();
+            if let Some(r) = job.finished.take() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("job did not finish");
+    }
+
+    /// An ordinary entry `docs/readme.txt` must not land outside the destination when
+    /// `docs` already exists there as a junction to another folder.
+    #[test]
+    fn unzip_refuses_existing_junction() {
+        let dir = std::env::temp_dir().join("quokka-unzip-junction");
+        let _ = fs::remove_dir_all(&dir);
+        let (dest, outside) = (dir.join("dest"), dir.join("outside"));
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let archive = dir.join("a.zip");
+        let mut z = crate::zip::ZipWriter::create(&archive).unwrap();
+        z.add_dir("docs", None).unwrap();
+        z.add_file("docs/readme.txt", &mut &b"inside"[..], None, |_| Ok(())).unwrap();
+        z.add_file("docs/deep/more.txt", &mut &b"inside"[..], None, |_| Ok(())).unwrap();
+        z.finish().unwrap();
+        crate::safe_fs::tests::make_dir_link(&outside, &dest.join("docs"));
+
+        let r = finish(start_unzip(archive.clone(), dest.clone(), true, Waker::noop()));
+        assert!(r.is_err(), "{r:?}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing written through the junction");
+
+        // a link at the file itself is refused too
+        let _ = fs::remove_dir(dest.join("docs"));
+        fs::create_dir_all(dest.join("docs")).unwrap();
+        fs::write(outside.join("target.txt"), b"keep").unwrap();
+        std::os::windows::fs::symlink_file(outside.join("target.txt"), dest.join("docs/readme.txt")).ok();
+        if crate::safe_fs::is_link(&dest.join("docs/readme.txt")) {
+            let r = finish(start_unzip(archive.clone(), dest.clone(), true, Waker::noop()));
+            assert!(r.is_err(), "{r:?}");
+            assert_eq!(fs::read(outside.join("target.txt")).unwrap(), b"keep");
+        }
+
+        // without links it still extracts normally
+        let _ = fs::remove_dir_all(&dest);
+        finish(start_unzip(archive, dest.clone(), false, Waker::noop())).unwrap();
+        assert_eq!(fs::read(dest.join("docs/deep/more.txt")).unwrap(), b"inside");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recycle_from_worker_thread() {

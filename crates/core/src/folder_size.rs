@@ -1,9 +1,91 @@
-//! Cancellable background folder size scans for one tab.
+//! Cancellable background folder size scans for one tab, and the cache of their
+//! results shared by all tabs.
 
 use crate::ports::{Services, Size};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a calculated folder size is shown again without a new calculation.
+/// Changes made by Quokka itself drop the affected sizes at once; this bounds how
+/// stale a size can get from changes made by other programs deep inside the folder.
+pub const SIZE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Folders the cache remembers; past that, expired ones are dropped, then all.
+const SIZE_CACHE_MAX: usize = 50_000;
+
+struct Cached {
+    size: Size,
+    /// The folder's own modification time when it was measured: it changes when
+    /// items are added, removed or renamed directly inside it.
+    modified: Option<SystemTime>,
+    at: Instant,
+}
+
+/// Folder sizes calculated during this session (Alt+Enter), kept in memory only,
+/// so coming back to a folder or opening it in another tab shows them at once.
+#[derive(Clone, Default)]
+pub struct SizeCache(Arc<Mutex<HashMap<String, Cached>>>);
+
+/// Case-insensitive key without trailing separators (Windows paths).
+fn key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+}
+
+impl SizeCache {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn put(&self, path: &Path, size: Size, modified: Option<SystemTime>) {
+        let mut map = self.map();
+        if map.len() >= SIZE_CACHE_MAX {
+            map.retain(|_, c| c.at.elapsed() < SIZE_CACHE_TTL);
+            if map.len() >= SIZE_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(key(path), Cached { size, modified, at: Instant::now() });
+    }
+
+    /// The remembered size of `path`, if it is recent and the folder's own
+    /// modification time (`modified`, from the listing) has not changed since.
+    pub fn get(&self, path: &Path, modified: Option<SystemTime>) -> Option<Size> {
+        let k = key(path);
+        let mut map = self.map();
+        let c = map.get(&k)?;
+        if c.at.elapsed() < SIZE_CACHE_TTL && c.modified == modified {
+            Some(c.size)
+        } else {
+            map.remove(&k);
+            None
+        }
+    }
+
+    /// Something changed directly inside `dir`: its size and those of all folders
+    /// above it are no longer right.
+    pub fn changed_in(&self, dir: &Path) {
+        let mut map = self.map();
+        for a in dir.ancestors() {
+            map.remove(&key(a));
+        }
+    }
+
+    /// `path` was removed or replaced: forget it, everything inside it and the
+    /// folders above it.
+    pub fn removed(&self, path: &Path) {
+        let k = key(path);
+        let prefix = format!("{k}\\");
+        let mut map = self.map();
+        map.retain(|other, _| !other.starts_with(&prefix));
+        drop(map);
+        self.changed_in(path);
+    }
+
+    pub fn clear(&self) {
+        self.map().clear();
+    }
+}
 
 #[derive(Default)]
 pub struct FolderSizes {
@@ -121,6 +203,32 @@ mod tests {
         assert_eq!(fsz.sizes[Path::new("/a")].bytes, 11);
         fsz.clear();
         assert!(fsz.sizes.is_empty() && fsz.pending.is_empty());
+    }
+
+    #[test]
+    fn cache_checks_modified_time_and_forgets_changed_folders() {
+        let cache = SizeCache::default();
+        let size = |bytes| Size { bytes, skipped: 0 };
+        let t1 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let t2 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2));
+        cache.put(Path::new("C:\\r\\a"), size(10), t1);
+        cache.put(Path::new("C:\\r"), size(30), None);
+        cache.put(Path::new("C:\\r\\a\\deep"), size(4), None);
+        cache.put(Path::new("C:\\r\\b"), size(20), None);
+        assert_eq!(cache.get(Path::new("c:/R/A/"), t1), Some(size(10)), "case and separators do not matter");
+        assert_eq!(cache.get(Path::new("C:\\r\\a"), t2), None, "the folder changed since");
+        assert_eq!(cache.get(Path::new("C:\\r\\a"), t1), None, "and is forgotten");
+        // a change inside a/deep: deep, a (already gone) and r are wrong now, b is not
+        cache.changed_in(Path::new("C:\\r\\a\\deep"));
+        assert_eq!(cache.get(Path::new("C:\\r\\a\\deep"), None), None);
+        assert_eq!(cache.get(Path::new("C:\\r"), None), None);
+        assert_eq!(cache.get(Path::new("C:\\r\\b"), None), Some(size(20)));
+        // removing a folder forgets what was inside it
+        cache.put(Path::new("C:\\r\\b\\in"), size(5), None);
+        cache.put(Path::new("C:\\r\\bb"), size(6), None);
+        cache.removed(Path::new("C:\\r\\b"));
+        assert_eq!(cache.get(Path::new("C:\\r\\b\\in"), None), None);
+        assert_eq!(cache.get(Path::new("C:\\r\\bb"), None), Some(size(6)), "a sibling with a longer name stays");
     }
 
     #[test]

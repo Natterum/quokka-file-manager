@@ -662,7 +662,8 @@ impl QuokkaApp {
     pub(super) fn modal_ui(&mut self, ctx: &egui::Context) {
         let mut modal = std::mem::replace(&mut self.modal, Modal::None);
         let x_close = take_dialog_close(ctx);
-        let esc = x_close || ctx.input(|i| i.key_pressed(Key::Escape));
+        // Esc in a full-screen player only leaves full screen
+        let esc = x_close || (!super::media::fullscreen() && ctx.input(|i| i.key_pressed(Key::Escape)));
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let keep = match &mut modal {
             Modal::None => false,
@@ -892,7 +893,13 @@ impl QuokkaApp {
             Modal::Input { kind, title, label, text, first, error } => self.input_dialog(ctx, esc, enter, kind, title, label, text, first, error),
             Modal::Transfer { mv, sources, dest, overwrite, first } => self.transfer_dialog(ctx, esc, enter, mv, sources, dest, overwrite, first),
             Modal::ConfirmDelete { sources, permanent } => self.delete_dialog(ctx, esc, enter, sources, permanent),
-            Modal::Preview(viewer) => viewer.show(ctx, esc),
+            Modal::Preview(viewer) => {
+                let open = viewer.show(ctx, esc);
+                if !open {
+                    self.remember_media_volume();
+                }
+                open
+            }
             Modal::Editor { path, text, original, confirm_close } => self.editor_dialog(ctx, esc, path, text, original, confirm_close),
             Modal::Unzip { archives, dest, subfolder, overwrite, first } => self.unzip_dialog(ctx, esc, enter, archives, dest, subfolder, overwrite, first),
             Modal::ConfirmQuit => self.quit_dialog(ctx, esc),

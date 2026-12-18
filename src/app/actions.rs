@@ -6,7 +6,7 @@ use super::*;
 impl QuokkaApp {
     pub(super) fn text_focus(&self, ctx: &egui::Context) -> bool {
         ctx.memory(|m| m.focused())
-            .is_some_and(|f| f == path_edit_id(0) || f == path_edit_id(1))
+            .is_some_and(|f| f == path_edit_id(0) || f == path_edit_id(1) || (f == quickview::search_id() && self.quick_view.is_some()))
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -81,7 +81,8 @@ impl QuokkaApp {
             if let Some(f) = ctx.memory(|m| m.focused()) {
                 let editing = |i: usize| self.sides[i].panel().editing_path.is_some();
                 let ok = (f == path_edit_id(0) && editing(0))
-                    || (f == path_edit_id(1) && editing(1));
+                    || (f == path_edit_id(1) && editing(1))
+                    || (f == quickview::search_id() && self.quick_view.is_some());
                 if !ok {
                     ctx.memory_mut(|m| m.surrender_focus(f));
                 }
@@ -184,6 +185,10 @@ impl QuokkaApp {
                     Some(_) => None,
                     None => Some(quickview::QuickView::new(ctx, 1 - self.active)),
                 };
+                if self.quick_view.is_none() {
+                    // volume and repeat changed in its player
+                    self.remember_media_volume();
+                }
             }
             Action::Cursor(d) => self.ap().move_cursor(d),
             Action::CursorFirst => self.ap().set_cursor(0),

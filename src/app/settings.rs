@@ -15,7 +15,7 @@ pub(super) enum SettingsGroup {
 impl SettingsGroup {
     pub(super) fn all() -> [(SettingsGroup, &'static str, Glyph); 5] {
         [
-        (SettingsGroup::View, tr!("Вид и файлы", "View and files"), Glyph::Eye),
+        (SettingsGroup::View, tr!("Общие", "General"), Glyph::Gear),
         (SettingsGroup::Appearance, tr!("Оформление", "Appearance"), Glyph::Image),
         (SettingsGroup::Search, tr!("Поиск", "Search"), Glyph::Search),
         (SettingsGroup::Sidebar, tr!("Избранное и меню", "Favorites and menu"), Glyph::Star),
@@ -30,8 +30,8 @@ impl SettingsGroup {
         }
         let words = match self {
             SettingsGroup::Keys => return hotkeys::matches(q),
-            SettingsGroup::View => tr!("колонки столбцы состав порядок расположение язык интерфейса english русский вид и файлы скрытые файлы иконки значки связанных приложений окно две панели внешний редактор команда f4 f11 f12 трей область уведомлений значок закрытии скрывать сворачивать несколько окон экземпляров запуск сеанс сессия вкладки восстанавливать", "columns visibility order arrangement interface language english russian view and files hidden files icons associated applications window two panes dual external editor command f4 f11 f12 tray notification area icon close hide minimize multiple windows instances startup session tabs restore"),
-            SettingsGroup::Appearance => tr!("оформление внешний вид шрифт скругление углов радиус тема светлая тёмная темная цвета пресет акцент палитра", "appearance look font typeface rounding corners radius theme light dark colours colors preset accent palette"),
+            SettingsGroup::View => tr!("колонки столбцы состав порядок расположение язык интерфейса english русский общие основные вид и файлы скрытые файлы иконки значки связанных приложений окно две панели внешний редактор команда f4 f11 f12 трей область уведомлений значок закрытии скрывать сворачивать несколько окон экземпляров запуск вместе с windows автозапуск автозагрузка при входе сеанс сессия вкладки восстанавливать аудио видео музыка звук плеер автовоспроизведение воспроизведение", "columns visibility order arrangement interface language english russian general view and files hidden files icons associated applications window two panes dual external editor command f4 f11 f12 tray notification area icon close hide minimize multiple windows instances startup start with windows autostart autorun sign in session tabs restore audio video music sound player autoplay playback"),
+            SettingsGroup::Appearance => tr!("оформление внешний вид масштаб размер увеличить уменьшить шрифт скругление углов радиус тема светлая тёмная темная цвета пресет акцент палитра", "appearance look scale size zoom larger smaller font typeface rounding corners radius theme light dark colours colors preset accent palette"),
             SettingsGroup::Search => tr!("поиск фильтр по имени регулярные выражения regex регистр букв ctrl+f alt+r", "search filter by name regular expressions regex case sensitive letters ctrl+f alt+r"),
             SettingsGroup::Sidebar => tr!("избранное и меню боковое меню подписи диски закладки порядок восстановить", "favorites and menu sidebar labels drives bookmarks order restore"),
         };
@@ -226,6 +226,28 @@ pub(super) fn settings_nav(ui: &mut Ui, group: &mut SettingsGroup, visible: &[Se
 
 /// The «Оформление» settings page: font, corner rounding and colour theme.
 pub(super) fn appearance_page(ui: &mut Ui, look: &mut theme::Appearance) {
+    jb_group(ui, tr!("Масштаб", "Scale"));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr!("Масштаб интерфейса:", "Interface scale:")).size(13.5).color(TEXT()));
+        ui.add_space(8.0);
+        // a list rather than a slider: the dialog changes size under the mouse as it applies
+        egui::ComboBox::from_id_salt("settings-scale")
+            .selected_text(format!("{} %", theme::clamp_scale(look.scale)))
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for scale in theme::SCALES {
+                    let label = if scale == 100 { trf!("{scale} % (обычный)", "{scale} % (default)") } else { format!("{scale} %") };
+                    ui.selectable_value(&mut look.scale, scale, label);
+                }
+            });
+        if look.scale != 100 && jb_btn(ui, tr!("Сбросить", "Reset"), false).clicked() {
+            look.scale = 100;
+        }
+    });
+    ui.spacing_mut().item_spacing.y = 2.0;
+    jb_comment(ui, 0.0, tr!("Увеличивает или уменьшает текст, значки и все элементы окна поверх масштаба экрана Windows.", "Makes text, icons and every element of the window larger or smaller, on top of the Windows display scale."));
+    ui.spacing_mut().item_spacing.y = 6.0;
+
     jb_group(ui, tr!("Шрифт", "Font"));
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr!("Шрифт интерфейса:", "Interface font:")).size(13.5).color(TEXT()));
@@ -361,6 +383,20 @@ pub(super) fn jb_option(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, 
 }
 
 impl QuokkaApp {
+    /// Keep the player volume, the repeat and visualiser buttons for the next files and the
+    /// next start.
+    pub(super) fn remember_media_volume(&mut self) {
+        let volume = super::media::saved_volume();
+        let repeat = super::media::repeat();
+        let visualizer = super::media::visualizer();
+        if (volume - self.settings.media_volume).abs() > 0.001 || repeat != self.settings.media_loop || visualizer != self.settings.media_visualizer {
+            self.settings.media_volume = volume;
+            self.settings.media_loop = repeat;
+            self.settings.media_visualizer = visualizer;
+            self.save_settings();
+        }
+    }
+
     pub(super) fn save_settings(&mut self) {
         if let Err(e) = self.settings.save() {
             self.toast(trf!("Не удалось сохранить настройки: {e}", "Failed to save settings: {e}"), true);
@@ -486,6 +522,7 @@ impl QuokkaApp {
         let mut reset = false;
         let mut edit_columns = None;
         let mut check_now = false;
+        let mut autostart = self.autostart;
         // Some(true) — import from a file, Some(false) — export to one
         let mut transfer: Option<bool> = None;
         let looks: Vec<Look> = self.settings.places.clone().iter().map(|pl| place_look(&mut self.icon_cache, ctx, pl)).collect();
@@ -569,6 +606,8 @@ impl QuokkaApp {
                                 if cfg!(windows) {
                                     jb_option(ui, &mut st.associated_icons, tr!("Иконки связанных приложений", "Associated application icons"), tr!("Значки Windows для файлов в панелях и результатах поиска. Если значок недоступен, используется встроенный.", "Windows icons for files in panes and search results. If an icon is unavailable, the built-in one is used."), &q);
                                 }
+                                jb_group(ui, tr!("Аудио и видео", "Audio and video"));
+                                jb_option(ui, &mut st.media_autoplay, tr!("Автовоспроизведение", "Autoplay"), tr!("Музыка и видео начинают играть сразу при открытии в просмотре (F3) и в быстром просмотре (Ctrl+Q). Если выключено, видео ждёт на первом кадре — пробел или щелчок запускают его.", "Music and video start playing as soon as they are opened in the viewer (F3) and in quick view (Ctrl+Q). When off, a video waits on its first frame — Space or a click starts it."), &q);
                                 jb_group(ui, tr!("Колонки файловых панелей", "File pane columns"));
                                 ui.horizontal(|ui| {
                                     if jb_btn(ui, tr!("Колонки левой панели…", "Left pane columns…"), false).clicked() { edit_columns = Some(0); }
@@ -578,6 +617,9 @@ impl QuokkaApp {
                                 jb_group(ui, tr!("Окно", "Window"));
                                 jb_option(ui, &mut st.dual, tr!("Две панели", "Two panes"), tr!("Показывать две файловые панели рядом. Клавиша F12.", "Show two file panes side by side. Key F12."), &q);
                                 jb_option(ui, &mut st.restore_session, tr!("Открывать папки прошлого сеанса", "Reopen folders from the last session"), tr!("При запуске вернуть вкладки обеих панелей и активную панель, как было при выходе.", "On startup, restore the tabs of both panes and the active pane as they were on exit."), &q);
+                                if cfg!(windows) {
+                                    jb_option(ui, &mut autostart, tr!("Запускать вместе с Windows", "Start with Windows"), tr!("Quokka открывается при входе в Windows. Это же можно выключить в диспетчере задач на вкладке «Автозагрузка».", "Quokka opens when you sign in to Windows. This can also be turned off on the Startup apps tab of Task Manager."), &q);
+                                }
                                 jb_option(ui, &mut st.multi_instance, tr!("Разрешить несколько окон Quokka", "Allow multiple Quokka windows"), tr!("Если выключено, повторный запуск не открывает второе окно, а показывает уже запущенное (папка из командной строки откроется в нём новой вкладкой).", "When off, launching again does not open a second window but shows the running one (a folder from the command line opens there in a new tab)."), &q);
                                 if cfg!(windows) {
                                     jb_group(ui, tr!("Область уведомлений (трей)", "Notification area (tray)"));
@@ -721,6 +763,12 @@ impl QuokkaApp {
             Some(false) => self.export_settings(),
             None => {}
         }
+        if autostart != self.autostart {
+            match quokka_infra::autostart::set(autostart) {
+                Ok(()) => self.autostart = autostart,
+                Err(e) => self.toast(trf!("Не удалось изменить автозапуск: {e}", "Failed to change starting with Windows: {e}"), true),
+            }
+        }
         if self.settings.hotkeys != before.hotkeys {
             hotkeys::install(hotkeys::Keymap::with_overrides(&self.settings.hotkeys));
         }
@@ -740,6 +788,7 @@ impl QuokkaApp {
             // file type names are made while listing a folder
             self.reload_all();
         }
+        super::media::set_autoplay(self.settings.media_autoplay);
         if self.settings != before {
             self.sync_settings();
             self.save_settings();

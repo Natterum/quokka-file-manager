@@ -175,7 +175,7 @@ mod tests {
     use std::sync::Arc;
 
     fn services() -> Services {
-        Services { fs: Arc::new(StdFs), watcher: None, waker: Waker::noop() }
+        Services { fs: Arc::new(StdFs), watcher: None, waker: Waker::noop(), sizes: Default::default() }
     }
 
     #[test]
